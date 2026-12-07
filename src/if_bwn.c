@@ -168,6 +168,15 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, rssi2x, CTLFLAG_RWTUN, &bwn_rssi2x, 0,
 static int bwn_txcdd = 0;
 SYSCTL_INT(_hw_bwn, OID_AUTO, txcdd, CTLFLAG_RWTUN, &bwn_txcdd, 0,
     "single-stream MCS: 0=SISO 1=CDD (both cores, brcmsmac 5 GHz default)");
+static int	bwn_fastbw = 1;
+SYSCTL_INT(_hw_bwn, OID_AUTO, fastbw, CTLFLAG_RWTUN, &bwn_fastbw, 0,
+    "N-PHY 20/40 MHz switch by PHY reset + PHY init only (no core re-init)");
+static u_int	bwn_fastbw_cnt = 0;
+SYSCTL_UINT(_hw_bwn, OID_AUTO, fastbw_cnt, CTLFLAG_RD, &bwn_fastbw_cnt, 0,
+    "number of fast 20/40 MHz switches");
+static u_int	bwn_fullbw_cnt = 0;
+SYSCTL_UINT(_hw_bwn, OID_AUTO, fullbw_cnt, CTLFLAG_RD, &bwn_fullbw_cnt, 0,
+    "number of band/bandwidth switches by full core re-init");
 static int	bwn_ht40 = 1;
 static int	bwn_ht40tx = 1;
 SYSCTL_INT(_hw_bwn, OID_AUTO, ht40tx, CTLFLAG_RDTUN, &bwn_ht40tx, 0,
@@ -5252,6 +5261,62 @@ bwn_core_stop(struct bwn_mac *mac)
 	mac->mac_status = BWN_MAC_STATUS_INITED;
 }
 
+/*
+ * Change the N-PHY bandwidth (20 <-> 40 MHz) without a full core re-init,
+ * like brcmsmac brcms_b_bw_set(): PHY reset with the new PHY clock
+ * (SICF_BW20/40), take the PHY out of reset (brcms_b_core_phy_clk) and
+ * run the PHY init again.  Microcode, initvals, DMA and keys are kept.
+ * The caller switches to the target channel afterwards.
+ */
+static int
+bwn_nphy_bw_switch(struct bwn_mac *mac)
+{
+	struct bwn_softc *sc = mac->mac_sc;
+	struct bwn_phy *phy = &mac->mac_phy;
+	uint16_t bw, m;
+	int error;
+
+	BWN_ASSERT_LOCKED(sc);
+
+	bwn_mac_suspend(mac);
+	phy->hw_bw40 = bwn_is_40mhz(mac);
+	bw = phy->hw_bw40 ? BWN_IOCTL_PHY_BANDWIDTH_40MHZ :
+	    BWN_IOCTL_PHY_BANDWIDTH_20MHZ;
+	m = BWN_IOCTL_PHYRESET | BWN_IOCTL_PHYCLOCK_ENABLE |
+	    BWN_IOCTL_PHY_BANDWIDTH;
+	if ((error = bhnd_write_ioctl(sc->sc_dev,
+	    BWN_IOCTL_PHYRESET | BWN_IOCTL_PHYCLOCK_ENABLE | bw, m)))
+		goto out;
+	DELAY(1000);
+	if ((error = bhnd_write_ioctl(sc->sc_dev, BHND_IOCTL_CLK_FORCE,
+	    BWN_IOCTL_PHYRESET | BHND_IOCTL_CLK_FORCE)))
+		goto out;
+	DELAY(1000);
+	if ((error = bhnd_write_ioctl(sc->sc_dev, 0, BHND_IOCTL_CLK_FORCE)))
+		goto out;
+	DELAY(1000);
+
+	phy->switch_analog(mac, 1);
+	if (phy->prepare_hw != NULL && (error = phy->prepare_hw(mac)))
+		goto out;
+	mac->mac_percal_freq = 0;
+	if ((error = bwn_phy_init(mac)))
+		goto out;
+	if (phy->set_im)
+		phy->set_im(mac, BWN_IMMODE_NONE);
+	if (phy->set_antenna)
+		phy->set_antenna(mac, BWN_ANT_DEFAULT);
+	bwn_set_txantenna(mac, BWN_ANT_DEFAULT);
+	bwn_mac_phy_clock_set(mac, true);
+	bwn_fastbw_cnt++;
+out:
+	bwn_mac_enable(mac);
+	if (error)
+		device_printf(sc->sc_dev, "fast %s MHz switch failed (%d), "
+		    "doing full re-init\n", phy->hw_bw40 ? "40" : "20", error);
+	return (error);
+}
+
 static int
 bwn_switch_band(struct bwn_softc *sc, struct ieee80211_channel *chan)
 {
@@ -5287,6 +5352,15 @@ bwn_switch_band(struct bwn_softc *sc, struct ieee80211_channel *chan)
 	    (up_dev->mac_phy.type != BWN_PHYTYPE_N ||
 	    up_dev->mac_phy.hw_bw40 == !!IEEE80211_IS_CHAN_HT40(chan)))
 		return (0);
+
+	/* Same band, only the N-PHY bandwidth changes (e.g. scan on HT40) */
+	if (bwn_fastbw && up_dev == sc->sc_curmac &&
+	    up_dev->mac_phy.gmode == gmode &&
+	    up_dev->mac_phy.type == BWN_PHYTYPE_N &&
+	    up_dev->mac_status >= BWN_MAC_STATUS_INITED &&
+	    bwn_nphy_bw_switch(up_dev) == 0)
+		return (0);
+	bwn_fullbw_cnt++;
 
 	DPRINTF(sc, BWN_DEBUG_RF | BWN_DEBUG_PHY | BWN_DEBUG_RESET,
 	    "switching to %s-GHz band\n",

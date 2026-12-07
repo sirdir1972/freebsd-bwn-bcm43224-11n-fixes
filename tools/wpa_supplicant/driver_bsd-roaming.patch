@@ -1,15 +1,35 @@
---- a/contrib/wpa/src/drivers/driver_bsd.c	2026-12-02 01:12:21.000000000 +0100
-+++ b/contrib/wpa/src/drivers/driver_bsd.c	2026-12-07 17:51:03.979959000 +0100
-@@ -72,6 +72,8 @@
+--- a/contrib/wpa/src/drivers/driver_bsd.c
++++ b/contrib/wpa/src/drivers/driver_bsd.c
+@@ -72,7 +72,28 @@
  	int	prev_privacy;	/* privacy state to restore on deinit */
  	int	prev_wpa;	/* wpa state to restore on deinit */
  	enum ieee80211_opmode opmode;	/* operation mode */
 +	struct os_reltime roam_start;	/* reassoc within ESS started */
 +	u8	roam_prev[ETH_ALEN];	/* BSS we are roaming away from */
  };
++
++/*
++ * net80211 does not send the scan complete event for a scan that was
++ * interrupted by traffic (scan_done(), ISCAN_INTERRUPT); wpa_supplicant
++ * would then wait for it forever and refuse all further scans with
++ * FAIL-BUSY.  Report completion ourselves if it does not arrive in time,
++ * like driver_nl80211's scan timeout; results come from the scan cache.
++ */
++#define	BSD_SCAN_TIMEOUT	15
++
++static void
++bsd_scan_timeout(void *eloop_ctx, void *timeout_ctx)
++{
++	struct bsd_driver_data *drv = eloop_ctx;
++
++	wpa_printf(MSG_DEBUG, "%s: scan timed out, reporting scan results",
++	    drv->ifname);
++	wpa_supplicant_event(timeout_ctx, EVENT_SCAN_RESULTS, NULL);
++}
  
  /* Generic functions for hostapd and wpa_supplicant */
-@@ -833,6 +835,25 @@
+ 
+@@ -833,11 +854,31 @@
  		case RTM_IEEE80211_DISASSOC:
  			if (drv->is_ap)
  				break;
@@ -35,7 +55,13 @@
  			wpa_supplicant_event(drv->ctx, EVENT_DISASSOC, NULL);
  			break;
  		case RTM_IEEE80211_SCAN:
-@@ -1386,6 +1407,44 @@
+ 			if (drv->is_ap)
+ 				break;
++			eloop_cancel_timeout(bsd_scan_timeout, drv, drv->ctx);
+ 			wpa_supplicant_event(drv->ctx, EVENT_SCAN_RESULTS,
+ 					     NULL);
+ 			break;
+@@ -1386,6 +1427,44 @@
  	mlme.im_ssid_len = params->ssid_len;
  	if (params->bssid != NULL)
  		os_memcpy(mlme.im_macaddr, params->bssid, IEEE80211_ADDR_LEN);
@@ -80,3 +106,28 @@
  	if (set80211var(drv, IEEE80211_IOC_MLME, &mlme, sizeof(mlme)) < 0)
  		return -1;
  	return ret;
+@@ -1446,8 +1525,13 @@
+ 			  sr.sr_ssid[i].len);
+ 	}
+ 
+-	/* NB: net80211 delivers a scan complete event so no need to poll */
+-	return set80211var(drv, IEEE80211_IOC_SCAN_REQ, &sr, sizeof(sr));
++	/* NB: net80211 delivers a scan complete event, except see above */
++	if (set80211var(drv, IEEE80211_IOC_SCAN_REQ, &sr, sizeof(sr)) < 0)
++		return -1;
++	eloop_cancel_timeout(bsd_scan_timeout, drv, drv->ctx);
++	eloop_register_timeout(BSD_SCAN_TIMEOUT, 0, bsd_scan_timeout, drv,
++	    drv->ctx);
++	return 0;
+ #else /* IEEE80211_IOC_SCAN_MAX_SSID */
+ 	/* set desired ssid before scan */
+ 	if (bsd_set_ssid(drv, params->ssids[0].ssid,
+@@ -1745,6 +1829,8 @@
+ {
+ 	struct bsd_driver_data *drv = priv;
+ 
++	eloop_cancel_timeout(bsd_scan_timeout, drv, drv->ctx);
++
+ 	if (drv->ifindex != 0 && !drv->if_removed) {
+ 		wpa_driver_bsd_set_wpa(drv, 0);
+ 

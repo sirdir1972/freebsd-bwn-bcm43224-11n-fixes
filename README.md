@@ -22,7 +22,7 @@ TCP throughput, iperf3, one stream, same laptop and AP:
 | 5 GHz (ch 40, HT40, 2x2) upload | ~2 Mbit/s | **54–68 Mbit/s** |
 | 5 GHz (ch 40, HT20) download / upload | – | 29 / 38 Mbit/s |
 | 2.4 GHz (ch 11, HT20) download / upload | 2–3 / ~3 Mbit/s | 14–19 / 10–14 Mbit/s |
-| 5 GHz (ch 128, HT40, second AP) download / upload | – | **62 / 71 Mbit/s** |
+| 5 GHz (ch 128, HT40, second AP) download / upload | – | **62–90 / 71–84 Mbit/s** |
 
 The 5 GHz channel in these tests was busy with other clients. On a
 quiet channel the numbers should be higher.
@@ -107,6 +107,13 @@ used as the reference.
     even with the fixes the calibration result is noise on this card and
     makes TX worse, root cause unknown. Periodic recalibration
     (`hw.bwn.percal`) exists but is off for the same reason.
+15. **20/40 MHz switch without a full core re-init.** Changing the PHY
+    bandwidth (e.g. at the start and end of every scan while on an HT40
+    channel) reloaded the microcode and re-initialised the whole core
+    (~150 ms each). Now it is done like brcmsmac `brcms_b_bw_set()`: PHY
+    reset with the new PHY clock, PHY init, microcode/DMA/keys untouched
+    (`hw.bwn.fastbw`, default on; counters `hw.bwn.fastbw_cnt`/`fullbw_cnt`).
+    Channel switching time of a scan 680 → 355 ms.
 
 ## Roaming between access points (wpa_supplicant)
 
@@ -123,6 +130,9 @@ wpa_supplicant abort the roam.
 `/usr/src/contrib/wpa`) works around both in wpa_supplicant's BSD driver:
 roaming is switched to `AUTO` only for the join and back to `MANUAL` once
 the old BSS is left, and that one leave notification is ignored.
+It also adds a scan timeout (15 s): net80211 does not send the scan-complete
+event for a scan that was interrupted by traffic, and wpa_supplicant then
+refused every further scan with `FAIL-BUSY` (so no more roaming).
 With it a roam takes about 1 s (driven by the test script), and an automatic
 roam after a scan completed in about 25 ms. The proper fix belongs in net80211
 (`sta_newstate()`, RUN → AUTH case). Build:
@@ -148,8 +158,8 @@ on its own. Note that net80211 answers scan requests from its cache for
 - MCS13–15 almost never succeed; rate control settles on MCS12.
 - PHY TX errors rise at high MCS; occasionally a "HW reset: PHY TX errors".
   TX IQ/LO calibration does not produce usable results (see 14).
-- Switching between 20 and 40 MHz (e.g. at the start and end of every scan)
-  does a full core re-init including firmware upload (~150 ms each).
+- Occasional "HW reset: PHY TX errors" under heavy load, sometimes followed
+  by a short disconnect.
 - ~15–25 % of aggregates get no Block-ACK. Firmware 784
   (broadcom-wl-6.30.163.46, cut with b43-fwcutter) works as a drop-in
   replacement but made no measurable difference.
@@ -225,6 +235,7 @@ ifconfig wlan0 media autoselect mode auto
 | `chanfix` | 7 | brcmsmac channel settings (1 spuravoid, 2 crsminu, 4 BSELU20) |
 | `nphy_txcal_fixes` | 0 | TX IQ/LO calibration fixes (experimental) |
 | `percal` / `percal_int` | 0 / 300 | periodic N-PHY recalibration (experimental) |
+| `fastbw` | 1 | 20/40 MHz switch by PHY reset + PHY init (also a sysctl) |
 
 Debug sysctls: `dev.bwn.0.ifs` (IFS/slot), `dev.bwn.0.macstat` (raw ucode
 MAC statistics, same layout as brcmsmac `struct macstat`), `dev.bwn.0.txfifo`,

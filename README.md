@@ -18,9 +18,10 @@ TCP throughput, iperf3, one stream, same laptop and AP:
 
 | | stock bwn (`-ht`) | patched |
 |---|---|---|
-| 5 GHz (ch 40, HT20) download | not usable (stuck at 6 Mbit/s rate) | **26–32 Mbit/s** |
-| 5 GHz upload | ~2 Mbit/s | **13–14 Mbit/s** |
-| 2.4 GHz download | 2–3 Mbit/s | 11–13 Mbit/s |
+| 5 GHz (ch 40, HT40, 2x2) download | not usable (stuck at 6 Mbit/s rate) | **35–46 Mbit/s** |
+| 5 GHz (ch 40, HT40, 2x2) upload | ~2 Mbit/s | **54–68 Mbit/s** |
+| 5 GHz (ch 40, HT20) download / upload | – | 29 / 38 Mbit/s |
+| 2.4 GHz (ch 11, HT20) download / upload | 2–3 / ~3 Mbit/s | 14–19 / 10–14 Mbit/s |
 
 The 5 GHz channel in these tests was busy with other clients. On a
 quiet channel the numbers should be higher.
@@ -59,24 +60,42 @@ used as the reference.
      about 100 s.
    - Diagnostic printouts at attach (board flags, PA type, TX power control).
 
-## Work in progress: TX A-MPDU (off by default)
+8. **40 MHz channels (HT40).** The microcode only transmits on a 40 MHz
+   channel if every frame has `TXC_BW_40` in MacTxControlLow (brcmsmac does
+   this). Without it nothing was sent (association timed out). Also added
+   40 MHz MCS transmit (HT-SIG CBW, L-SIG length, PHY control) and short
+   guard interval for RX and TX (`hw.bwn.ht40`, `ht40tx`, `sgi`, `sgitx`).
+   Note: FreeBSD's `regdomain.xml` has no HT40 bands for ETSI2 (e.g.
+   `country ES`); with `country BE`/`DE` (ETSI) HT40 is available.
+9. **TX A-MPDU (transmit aggregation)**, ported from brcmsmac `ampdu.c`
+   (same design as the unmerged b43 patches in OpenWrt PR #25922).
+   Upload on HT40 ~18 → ~46 Mbit/s. Bugs that had to be fixed on the way:
+   - the firmware's init values give the BE TX FIFO only 3.5 KB → underflow;
+     brcmsmac's FIFO resize for core rev 17–23 is now applied automatically;
+   - the fallback rate must be an HT rate, else no Block-ACK at all;
+   - the first subframe's fallback PLCP must carry the MPDU length, not the
+     A-MPDU length (the microcode reads the MPDU length from there);
+   - frames before the BA start sequence must be retried, not counted as
+     acked;
+   - TX-complete interrupts got lost (interrupt filter overwrote the reason
+     word) → the TX status FIFO is now drained on every interrupt task;
+   - after a hardware reset, frames still in the TX ring are completed as
+     failed (otherwise TX could stall forever).
+10. **Two TX spatial streams** (MCS8–15, SDM over both cores,
+    `hw.bwn.txstreams=2`). 5 GHz HT40 upload ~40 → ~70 Mbit/s.
+11. **kldunload panic** (`bwn_dma_ringfree` from `bwn_detach` with node
+    references of an already freed vap) fixed.
 
-`hw.bwn.ampdutx=1` enables experimental transmit aggregation. It is ported
-from brcmsmac `ampdu.c` and uses the same design as the (unmerged) b43 patches
-in OpenWrt PR #25922. Status:
+## Known limitations
 
-- The ADDBA session works. Aggregates are built (FIRST/MIDDLE/LAST in the TX
-  header, A-MPDU PLCP, software sequence numbers). The Block-ACK bitmap is
-  parsed from the second TX status word. There are software retries and BAR.
-- `hw.bwn.fifofix=1` (needed with ampdutx): the firmware's init values give
-  the BE TX FIFO only 3.5 KB, so every aggregate underflowed. This ports
-  brcmsmac's FIFO resize for core rev 17/20/22/23.
-- MCS fallback rate must be an HT rate for aggregates (fixed).
-- **Still not useful:** most aggregates get no Block-ACK from the AP, and
-  upload does not improve. Possibly a limitation of firmware 666 (the
-  OpenWrt PR reports the same with 666 and fewer missing BAs with 784).
-
-Help welcome.
+- MCS13–15 almost never succeed; rate control settles on MCS12.
+- PHY TX errors rise at high MCS; occasionally a "HW reset: PHY TX errors".
+  N-PHY calibration only runs at init (no periodic recalibration yet).
+- ~25 % of aggregates get no Block-ACK (possibly firmware 666).
+- 2.4 GHz RX frame error rate jumps at MCS4+.
+- RSSI / noise reporting is wrong (SNR shown as dBm).
+- Many tunables and debug sysctls left in from the analysis; needs cleanup
+  before upstreaming.
 
 ## Build and install
 
@@ -132,13 +151,20 @@ ifconfig wlan0 media autoselect mode auto
 | `nphy_rxiqcal` | 1 | RX IQ calibration (rev 6 / 2056) |
 | `nphy_rxchain` | 3 | RX core mask (experiment) |
 | `cwfix` | 0 | write 2^n−1 CW values (tested worse with ucode 666) |
-| `ampdutx` | 0 | experimental TX A-MPDU |
-| `fifofix` | 0 | brcmsmac TX FIFO sizes (needed for `ampdutx`) |
+| `ht40` | 1 | advertise / use 40 MHz channels |
+| `ht40tx` | 1 | transmit MCS at 40 MHz |
+| `sgi` / `sgitx` | 1 / 1 | short guard interval RX caps / TX |
+| `txstreams` | 2 | TX spatial streams (MCS8–15) |
+| `txcdd` | 0 | single-stream CDD (no gain measured) |
+| `ampdutx` | 1 | TX A-MPDU (implies `fifofix`) |
+| `ampdu_hold` / `ampdu_retries` | 8 / 16 | A-MPDU batching / software retries |
+| `fifofix` | 0 | brcmsmac TX FIFO sizes (automatic with `ampdutx`) |
 | `rxfer` | 0 | pass bad-FCS frames to count per-rate frame error rate |
 
 Debug sysctls: `dev.bwn.0.ifs` (IFS/slot), `dev.bwn.0.macstat` (raw ucode
 MAC statistics, same layout as brcmsmac `struct macstat`), `dev.bwn.0.txfifo`,
-`dev.bwn.0.rc`, `dev.bwn.0.tx_ampdu_*`.
+`dev.bwn.0.rc`, `dev.bwn.0.tx_ampdu_*`, `dev.bwn.0.txring`,
+`dev.bwn.0.phy_txerr`, `dev.bwn.0.tx_ht40`.
 `tools/w80211stats.c` dumps the net80211 statistics.
 
 ## License

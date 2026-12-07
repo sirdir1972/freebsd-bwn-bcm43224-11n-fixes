@@ -1,6 +1,14 @@
 --- a/sys/dev/bwn/if_bwnreg.h
 +++ b/sys/dev/bwn/if_bwnreg.h
-@@ -407,7 +407,7 @@
+@@ -312,6 +312,7 @@
+ #define	BWN_TX_MAC_START_MSDU		0x00000008
+ #define	BWN_TX_MAC_HWSEQ		0x00000010
+ #define	BWN_TX_MAC_5GHZ			0x00000080
++#define	BWN_TX_MAC_BW40			0x00000100	/* brcmsmac TXC_BW_40 */
+ #define	BWN_TX_MAC_SEND_CTSTOSELF	0x00000800
+ #define	BWN_TX_EFT_FB_CCK		0x00
+ #define	BWN_TX_EFT_FB_OFDM		0x01
+@@ -407,7 +408,7 @@
  #define	BWN_DMA0_RX_FRAMEOFFSET_FW598	38
  
  #define	BWN_TXRING_SLOTS		64

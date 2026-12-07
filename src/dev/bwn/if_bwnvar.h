@@ -473,6 +473,8 @@ struct bwn_phy {
 	int				supports_5ghz;
 
 	int				gmode;
+	int				hw_bw40;	/* PHY clocked for 40 MHz */
+	int				chantype;	/* bwn_chan_type_t of chan */
 	struct bwn_phy_g		phy_g;
 	struct bwn_phy_lp		phy_lp;
 
@@ -618,6 +620,8 @@ struct bwn_stats {
 	uint64_t			tx_unsupported_mcs;
 	uint64_t			tx_bad_ac;
 	uint64_t			tx_cck_on_5g;
+	uint64_t			tx_ht40;
+	uint64_t			tx_ht20_on40;
 	uint64_t			rx_ring_overflow;
 	int64_t				rx_pwr0_sum;
 	int64_t				rx_pwr1_sum;
@@ -639,6 +643,9 @@ struct bwn_stats {
 	uint64_t			tx_ampdu_noba;	/* aggregate without BA */
 	uint64_t			tx_ampdu_bar;
 	uint64_t			tx_ampdu_badstat;
+	uint64_t			tx_ampdu_hold;
+	uint64_t			tx_lost_intr;
+	uint64_t			phy_txerr;
 };
 
 /* Noise Calculation (Link Quality) */
@@ -999,6 +1006,9 @@ struct bwn_mac {
 	struct bwn_stats		mac_stats;
 	uint32_t			mac_reason_intr;
 	uint32_t			mac_reason[6];
+	/* written by the interrupt filter, consumed by bwn_intrtask */
+	volatile uint32_t		mac_reason_intr_pend;
+	volatile uint32_t		mac_reason_pend[6];
 	uint32_t			mac_intr_mask;
 	int				mac_suspended;
 
@@ -1186,6 +1196,8 @@ bwn_is_40mhz(struct bwn_mac *mac)
 {
 	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
 
+	if (ic->ic_curchan == NULL)	/* before ieee80211_ifattach() */
+		return (0);
 	return !! (IEEE80211_IS_CHAN_HT40(ic->ic_curchan));
 }
 
@@ -1194,7 +1206,11 @@ bwn_get_centre_freq(struct bwn_mac *mac)
 {
 
 	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
-	/* XXX TODO: calculate correctly for HT40 mode */
+
+	if (IEEE80211_IS_CHAN_HT40U(ic->ic_curchan))
+		return ic->ic_curchan->ic_freq + 10;
+	if (IEEE80211_IS_CHAN_HT40D(ic->ic_curchan))
+		return ic->ic_curchan->ic_freq - 10;
 	return ic->ic_curchan->ic_freq;
 }
 
@@ -1202,7 +1218,10 @@ static inline int
 bwn_get_chan_centre_freq(struct bwn_mac *mac, struct ieee80211_channel *chan)
 {
 
-	/* XXX TODO: calculate correctly for HT40 mode */
+	if (IEEE80211_IS_CHAN_HT40U(chan))
+		return chan->ic_freq + 10;
+	if (IEEE80211_IS_CHAN_HT40D(chan))
+		return chan->ic_freq - 10;
 	return chan->ic_freq;
 }
 

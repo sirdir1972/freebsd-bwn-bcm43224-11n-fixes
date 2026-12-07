@@ -147,6 +147,24 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, txstreams, CTLFLAG_RDTUN, &bwn_txstreams, 0,
 static int bwn_sgitx = 1;
 SYSCTL_INT(_hw_bwn, OID_AUTO, sgitx, CTLFLAG_RWTUN, &bwn_sgitx, 0,
     "TX short guard interval for MCS (if the peer supports it)");
+static int bwn_percal = 0;
+SYSCTL_INT(_hw_bwn, OID_AUTO, percal, CTLFLAG_RWTUN, &bwn_percal, 0,
+    "N-PHY calibration: 0=init only, 1=+after assoc/chan change, 2=+periodic");
+static int bwn_percal_int = 300;
+SYSCTL_INT(_hw_bwn, OID_AUTO, percal_int, CTLFLAG_RWTUN, &bwn_percal_int, 0,
+    "periodic N-PHY calibration interval (s)");
+static int bwn_percal_rxtype = 0;
+SYSCTL_INT(_hw_bwn, OID_AUTO, percal_rxtype, CTLFLAG_RWTUN, &bwn_percal_rxtype, 0,
+    "RX IQ cal type for periodic calibration");
+#ifdef BWN_GPL_PHY
+int	bwn_nphy_perical(struct bwn_mac *, int, int *);
+#endif
+static void	bwn_percal_run(struct bwn_mac *, const char *);
+static void	bwn_percal_check(struct bwn_mac *, int);
+static int	bwn_sysctl_percal(SYSCTL_HANDLER_ARGS);
+static int bwn_rssi2x = 1;
+SYSCTL_INT(_hw_bwn, OID_AUTO, rssi2x, CTLFLAG_RWTUN, &bwn_rssi2x, 0,
+    "N-PHY: report RSSI to net80211 in 0.5 dB units (correct scale)");
 static int bwn_txcdd = 0;
 SYSCTL_INT(_hw_bwn, OID_AUTO, txcdd, CTLFLAG_RWTUN, &bwn_txcdd, 0,
     "single-stream MCS: 0=SISO 1=CDD (both cores, brcmsmac 5 GHz default)");
@@ -2525,6 +2543,7 @@ bwn_core_init(struct bwn_mac *mac)
 	mac->mac_phy.hwpctl = (bwn_hwpctl) ? 1 : 0;
 	BWN_GETTIME(mac->mac_phy.nexttime);
 	mac->mac_phy.txerrors = BWN_TXERROR_MAX;
+	mac->mac_percal_freq = 0;	/* force recalibration after (re)init */
 	bzero(&mac->mac_stats, sizeof(mac->mac_stats));
 	mac->mac_stats.link_noise = -95;
 	mac->mac_reason_intr = 0;
@@ -5410,6 +5429,7 @@ bwn_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		bwn_set_pretbtt(mac);
 		bwn_spu_setdelay(mac, 0);
 		bwn_set_macaddr(mac);
+		bwn_percal_check(mac, 1);
 	}
 
 	BWN_UNLOCK(sc);
@@ -6468,7 +6488,7 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 	struct ieee80211_node *ni;
 	struct ieee80211com *ic = &sc->sc_ic;
 	uint32_t macstat;
-	int padding, rate, rssi = 0, noise = 0;
+	int padding, rate, rssi = 0, noise = 0, sig_dbm;
 	uint16_t phytype, phystat0, phystat3, chanstat;
 	int isht = 0;
 	int badfcs = 0, feridx;
@@ -6615,12 +6635,27 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 	 * RSSI here is absolute, not relative to the noise floor.
 	 */
 	noise = mac->mac_stats.link_noise;
-	rssi = rssi - noise;
+	sig_dbm = rssi;
+	/*
+	 * net80211 wants the signal relative to the noise floor in 0.5 dB
+	 * units (ifconfig shows rssi/2 + nf); bwn passed plain dB, which
+	 * halved every SNR seen by net80211 and wpa_supplicant.
+	 */
+	if (bwn_rssi2x && phytype == BWN_PHYTYPE_N)
+		rssi = 2 * (rssi - noise);
+	else
+		rssi = rssi - noise;
+	if (rssi < 0)
+		rssi = 0;
+	else if (rssi > 127)
+		rssi = 127;
 
-	/* RX radio tap */
+	/* RX radio tap: absolute dBm */
 	if (ieee80211_radiotap_active(ic))
 		bwn_rx_radiotap(mac, m, rxhdr, plcp,
-		    isht ? (rate | IEEE80211_RATE_MCS) : rate, rssi, noise);
+		    isht ? (rate | IEEE80211_RATE_MCS) : rate,
+		    (bwn_rssi2x && phytype == BWN_PHYTYPE_N) ? sig_dbm : rssi,
+		    noise);
 	m_adj(m, -IEEE80211_CRC_LEN);
 
 	BWN_UNLOCK(sc);
@@ -7798,8 +7833,94 @@ bwn_task_15s(struct bwn_mac *mac)
 	}
 	if (mac->mac_phy.task_15s)
 		mac->mac_phy.task_15s(mac);
+	bwn_percal_check(mac, 0);
 
 	mac->mac_phy.txerrors = BWN_TXERROR_MAX;
+}
+
+static void
+bwn_percal_run(struct bwn_mac *mac, const char *why)
+{
+	struct bwn_softc *sc = mac->mac_sc;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct bintime t0, t1;
+	int error, rxerr;
+
+	BWN_ASSERT_LOCKED(sc);
+	if (mac->mac_phy.type != BWN_PHYTYPE_N ||
+	    mac->mac_status < BWN_MAC_STATUS_STARTED)
+		return;
+	binuptime(&t0);
+	bwn_mac_suspend(mac);
+#ifdef BWN_GPL_PHY
+	error = bwn_nphy_perical(mac, bwn_percal_rxtype, &rxerr);
+#else
+	error = EOPNOTSUPP; rxerr = -1;
+#endif
+	bwn_mac_enable(mac);
+	binuptime(&t1);
+	bintime_sub(&t1, &t0);
+	mac->mac_stats.percal_last_us =
+	    ((uint64_t)t1.frac >> 32) * 1000000 >> 32;
+	mac->mac_percal_ticks = ticks;
+	if (ic->ic_curchan != NULL) {
+		mac->mac_percal_freq = ic->ic_curchan->ic_freq;
+		mac->mac_percal_flags = ic->ic_curchan->ic_flags;
+	}
+	if (error == 0)
+		mac->mac_stats.percal_ok++;
+	else
+		mac->mac_stats.percal_err++;
+	if (rxerr == 0)
+		mac->mac_stats.percal_rxok++;
+	DPRINTF(sc, BWN_DEBUG_CALIBRATE, "percal (%s): tx %d rx %d, %ju us\n", why,
+	    error, rxerr, (uintmax_t)mac->mac_stats.percal_last_us);
+	if (error != 0)
+		device_printf(sc->sc_dev, "N-PHY calibration (%s) failed: %d\n",
+		    why, error);
+}
+
+/* assoc: called on transition to RUN; otherwise from the 15 s task */
+static void
+bwn_percal_check(struct bwn_mac *mac, int assoc)
+{
+	struct bwn_softc *sc = mac->mac_sc;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap = TAILQ_FIRST(&ic->ic_vaps);
+	struct ieee80211_channel *c = ic->ic_curchan;
+
+	if (bwn_percal < 1 || mac->mac_phy.type != BWN_PHYTYPE_N ||
+	    c == NULL || vap == NULL)
+		return;
+	if (assoc) {
+		bwn_percal_run(mac, "assoc");
+		return;
+	}
+	if (vap->iv_state != IEEE80211_S_RUN ||
+	    (ic->ic_flags & IEEE80211_F_SCAN))
+		return;
+	if (c->ic_freq != mac->mac_percal_freq ||
+	    c->ic_flags != mac->mac_percal_flags)
+		bwn_percal_run(mac, "channel");
+	else if (bwn_percal >= 2 && bwn_percal_int > 0 &&
+	    (ticks - mac->mac_percal_ticks) >= bwn_percal_int * hz)
+		bwn_percal_run(mac, "periodic");
+}
+
+static int
+bwn_sysctl_percal(SYSCTL_HANDLER_ARGS)
+{
+	struct bwn_softc *sc = arg1;
+	int error, v = 0;
+
+	error = sysctl_handle_int(oidp, &v, 0, req);
+	if (error || req->newptr == NULL || v == 0)
+		return (error);
+	BWN_LOCK(sc);
+	if (sc->sc_curmac != NULL)
+		bwn_percal_run(sc->sc_curmac, "manual");
+	BWN_UNLOCK(sc);
+	return (0);
 }
 
 static void
@@ -8673,6 +8794,10 @@ bwn_sysctl_node(struct bwn_softc *sc)
 	    bwn_sysctl_txring, "A", "TX DMA ring state");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "percal_now", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    bwn_sysctl_percal, "I", "write 1: run N-PHY calibration now");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "txpoll", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    bwn_sysctl_txpoll, "I", "debug: poll TX status FIFO");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
@@ -8706,6 +8831,18 @@ bwn_sysctl_node(struct bwn_softc *sc)
 	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "tx_ampdu_hold", CTLFLAG_RD, &stats->tx_ampdu_hold, 0, "TX A-MPDU stat");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "percal_ok", CTLFLAG_RD, &stats->percal_ok, 0, "calibrations ok");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "percal_err", CTLFLAG_RD, &stats->percal_err, 0, "calibrations failed");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "percal_rxok", CTLFLAG_RD, &stats->percal_rxok, 0, "RX IQ cal ok");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "percal_last_us", CTLFLAG_RD, &stats->percal_last_us, 0, "duration");
 	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "phy_txerr", CTLFLAG_RD, &stats->phy_txerr, 0,

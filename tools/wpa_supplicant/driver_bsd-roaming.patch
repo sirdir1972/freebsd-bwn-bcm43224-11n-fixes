@@ -1,0 +1,82 @@
+--- a/contrib/wpa/src/drivers/driver_bsd.c	2026-12-02 01:12:21.000000000 +0100
++++ b/contrib/wpa/src/drivers/driver_bsd.c	2026-12-07 17:51:03.979959000 +0100
+@@ -72,6 +72,8 @@
+ 	int	prev_privacy;	/* privacy state to restore on deinit */
+ 	int	prev_wpa;	/* wpa state to restore on deinit */
+ 	enum ieee80211_opmode opmode;	/* operation mode */
++	struct os_reltime roam_start;	/* reassoc within ESS started */
++	u8	roam_prev[ETH_ALEN];	/* BSS we are roaming away from */
+ };
+ 
+ /* Generic functions for hostapd and wpa_supplicant */
+@@ -833,6 +835,25 @@
+ 		case RTM_IEEE80211_DISASSOC:
+ 			if (drv->is_ap)
+ 				break;
++			if (!is_zero_ether_addr(drv->roam_prev)) {
++				struct os_reltime now;
++
++				/*
++				 * net80211 announces leaving the old BSS
++				 * (RUN -> AUTH) after we already asked to
++				 * join the new one; reporting it would abort
++				 * the roam in progress.
++				 */
++				os_get_reltime(&now);
++				os_memset(drv->roam_prev, 0, ETH_ALEN);
++				if (!os_reltime_expired(&now, &drv->roam_start,
++				    2)) {
++					wpa_printf(MSG_DEBUG, "%s: ignore "
++					    "DISASSOC from roam start",
++					    drv->ifname);
++					break;
++				}
++			}
+ 			wpa_supplicant_event(drv->ctx, EVENT_DISASSOC, NULL);
+ 			break;
+ 		case RTM_IEEE80211_SCAN:
+@@ -1386,6 +1407,44 @@
+ 	mlme.im_ssid_len = params->ssid_len;
+ 	if (params->bssid != NULL)
+ 		os_memcpy(mlme.im_macaddr, params->bssid, IEEE80211_ADDR_LEN);
++	if (params->prev_bssid != NULL && params->bssid != NULL &&
++	    !ether_addr_equal(params->prev_bssid, params->bssid)) {
++		struct ifmediareq ifmr;
++		int i, roamed = 0;
++
++		os_get_reltime(&drv->roam_start);
++		os_memcpy(drv->roam_prev, params->prev_bssid, ETH_ALEN);
++		/*
++		 * Roaming to another BSS of the same ESS.  A join while in
++		 * RUN makes net80211 go RUN -> AUTH as if deauthenticated,
++		 * and in that case it only sends the AUTH request when
++		 * roaming is AUTO; with MANUAL (ours) authentication always
++		 * timed out.  Allow AUTO until the (queued) transition has
++		 * left RUN, then switch back to MANUAL.
++		 */
++		if (set80211param(drv, IEEE80211_IOC_ROAMING,
++		    IEEE80211_ROAMING_AUTO) == 0) {
++			if (set80211var(drv, IEEE80211_IOC_MLME, &mlme,
++			    sizeof(mlme)) < 0)
++				ret = -1;
++			else for (i = 0; i < 100; i++) {
++				os_memset(&ifmr, 0, sizeof(ifmr));
++				os_strlcpy(ifmr.ifm_name, drv->ifname,
++				    sizeof(ifmr.ifm_name));
++				if (ioctl(drv->global->sock, SIOCGIFMEDIA,
++				    &ifmr) < 0 ||
++				    (ifmr.ifm_status & IFM_ACTIVE) == 0)
++					break;
++				os_sleep(0, 2000);
++			}
++			set80211param(drv, IEEE80211_IOC_ROAMING,
++			    IEEE80211_ROAMING_MANUAL);
++			roamed = 1;
++		}
++		if (roamed)
++			return ret;
++	} else
++		os_memset(drv->roam_prev, 0, ETH_ALEN);
+ 	if (set80211var(drv, IEEE80211_IOC_MLME, &mlme, sizeof(mlme)) < 0)
+ 		return -1;
+ 	return ret;

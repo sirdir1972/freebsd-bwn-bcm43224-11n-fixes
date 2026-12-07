@@ -178,5 +178,6 @@ extern	void bwn_nphy_op_software_rfkill(struct bwn_mac *mac, bool blocked);
 extern	void bwn_nphy_op_switch_analog(struct bwn_mac *mac, bool on);
 extern	int bwn_nphy_op_switch_channel(struct bwn_mac *mac, unsigned int new_channel);
 extern	unsigned int bwn_nphy_op_get_default_chan(struct bwn_mac *mac);
+extern	int bwn_nphy_perical(struct bwn_mac *mac, int rxtype, int *rxerr);
 
 #endif	/* __IF_BWN_PHY_N_CORE_H__ */

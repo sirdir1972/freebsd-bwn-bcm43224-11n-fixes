@@ -1,0 +1,14 @@
+#!/bin/sh
+# PROVIDE: bwn_roamd
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=bwn_roamd
+rcvar=bwn_roamd_enable
+: ${bwn_roamd_enable:=NO}
+: ${bwn_roamd_if:=wlan0}
+pidfile=/var/run/${name}.pid
+command=/usr/sbin/daemon
+command_args="-f -P ${pidfile} -t ${name} /usr/local/sbin/bwn_roamd ${bwn_roamd_if}"
+load_rc_config $name
+run_rc_command "$1"

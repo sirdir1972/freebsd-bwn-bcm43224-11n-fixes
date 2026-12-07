@@ -1,0 +1,29 @@
+#!/bin/sh
+# bwn_roamd: periodic scan trigger for wpa_supplicant (stand-in for bgscan,
+# which FreeBSD's wpa_supplicant builds lack). wpa_supplicant itself picks a
+# better BSS of the same ESS after each scan.
+IF=${1:-wlan0}
+TH=${ROAM_TH:--67}        # dBm: below this, scan often
+SHORT=${ROAM_SHORT:-30}
+LONG=${ROAM_LONG:-300}
+last=0; prev=""
+while :; do
+	st=$(wpa_cli -i "$IF" status 2>/dev/null)
+	state=$(echo "$st" | sed -n 's/^wpa_state=//p')
+	b=$(echo "$st" | sed -n 's/^bssid=//p')
+	if [ "$state" = COMPLETED ] && [ -n "$b" ]; then
+		if [ "$b" != "$prev" ]; then
+			logger -t bwn_roamd "associated to $b (freq $(echo "$st" | sed -n 's/^freq=//p'))"
+			prev=$b; last=$(date +%s)
+		fi
+		lvl=$(wpa_cli -i "$IF" bss "$b" 2>/dev/null | sed -n 's/^level=//p')
+		iv=$LONG
+		[ -n "$lvl" ] && [ "$lvl" -lt "$TH" ] && iv=$SHORT
+		now=$(date +%s)
+		if [ $((now - last)) -ge "$iv" ]; then
+			wpa_cli -i "$IF" scan >/dev/null 2>&1
+			last=$now
+		fi
+	fi
+	sleep 10
+done

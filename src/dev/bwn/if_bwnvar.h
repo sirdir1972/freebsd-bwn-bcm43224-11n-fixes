@@ -646,6 +646,10 @@ struct bwn_stats {
 	uint64_t			tx_ampdu_hold;
 	uint64_t			tx_lost_intr;
 	uint64_t			phy_txerr;
+	uint64_t			percal_ok;
+	uint64_t			percal_err;
+	uint64_t			percal_rxok;
+	uint64_t			percal_last_us;
 };
 
 /* Noise Calculation (Link Quality) */
@@ -1025,6 +1029,9 @@ struct bwn_mac {
 	struct bwn_key			mac_key[58];
 
 	unsigned int			mac_task_state;
+	uint32_t			mac_percal_freq;	/* chan of last percal */
+	uint32_t			mac_percal_flags;
+	int				mac_percal_ticks;	/* ticks of last percal */
 	struct task			mac_intrtask;
 	struct task			mac_hwreset;
 	struct task			mac_txpower;

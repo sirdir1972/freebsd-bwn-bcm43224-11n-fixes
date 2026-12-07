@@ -22,6 +22,7 @@ TCP throughput, iperf3, one stream, same laptop and AP:
 | 5 GHz (ch 40, HT40, 2x2) upload | ~2 Mbit/s | **54–68 Mbit/s** |
 | 5 GHz (ch 40, HT20) download / upload | – | 29 / 38 Mbit/s |
 | 2.4 GHz (ch 11, HT20) download / upload | 2–3 / ~3 Mbit/s | 14–19 / 10–14 Mbit/s |
+| 5 GHz (ch 128, HT40, second AP) download / upload | – | **62 / 71 Mbit/s** |
 
 The 5 GHz channel in these tests was busy with other clients. On a
 quiet channel the numbers should be higher.
@@ -85,15 +86,75 @@ used as the reference.
     `hw.bwn.txstreams=2`). 5 GHz HT40 upload ~40 → ~70 Mbit/s.
 11. **kldunload panic** (`bwn_dma_ringfree` from `bwn_detach` with node
     references of an already freed vap) fixed.
+12. **RSSI / signal reporting.** net80211 expects the SNR in 0.5 dB units;
+    bwn passed dB, so every signal was shown (and used for roaming
+    decisions) at half its real SNR, e.g. −76 instead of −55 dBm
+    (`hw.bwn.rssi2x`, default on). Radiotap gets absolute dBm.
+13. **Channel-dependent N-PHY settings as in brcmsmac** (`hw.bwn.chanfix`,
+    bitmask, default 7; inherited from b43):
+    - spur avoidance (PLL / TSF clock fraction) must use the *centre*
+      channel for HT40 and is needed on all chips except 4716 (bwn used the
+      control channel and only enabled it for 4716) — bit 1;
+    - `crsminu` gain-control value for 5 GHz 40 MHz was swapped with the
+      20 MHz one, and the static table was modified in place (sticky) —
+      bit 2;
+    - `BSELU20` (upper 20 MHz sideband select) was inverted — bit 4.
+    No throughput change measured on the test channel.
+14. **N-PHY TX IQ/LO calibration bugs** (inherited from b43, where this
+    path is dead code): busy-wait condition inverted, best coefficients
+    copied the wrong way, TX radio registers saved without core prefix and
+    never restored. Fixed behind `hw.bwn.nphy_txcal_fixes` (default **off**):
+    even with the fixes the calibration result is noise on this card and
+    makes TX worse, root cause unknown. Periodic recalibration
+    (`hw.bwn.percal`) exists but is off for the same reason.
+
+## Roaming between access points (wpa_supplicant)
+
+With two APs of the same network, switching AP failed every time: after a
+10 s authentication timeout wpa_supplicant gave up. This is not a bwn bug:
+when net80211 joins a new BSS while associated (RUN state) it behaves as if
+it had been deauthenticated (RUN → AUTH) and only sends the authentication
+request if the vap's roaming mode is `AUTO`. wpa_supplicant always sets
+`MANUAL`, so no AUTH frame was ever sent. In addition net80211 reports
+leaving the old BSS after the new join was requested, which made
+wpa_supplicant abort the roam.
+
+`tools/wpa_supplicant/driver_bsd-roaming.patch` (against
+`/usr/src/contrib/wpa`) works around both in wpa_supplicant's BSD driver:
+roaming is switched to `AUTO` only for the join and back to `MANUAL` once
+the old BSS is left, and that one leave notification is ignored.
+With it a roam takes about 1 s (driven by the test script), and an automatic
+roam after a scan completed in about 25 ms. The proper fix belongs in net80211
+(`sta_newstate()`, RUN → AUTH case). Build:
+
+```sh
+cd /usr/src && patch -p1 < .../tools/wpa_supplicant/driver_bsd-roaming.patch
+cd usr.sbin/wpa && make && sudo install -m 555 \
+  /usr/obj/usr/src/amd64.amd64/usr.sbin/wpa/wpa_supplicant/wpa_supplicant \
+  /usr/sbin/wpa_supplicant
+```
+
+(`freebsd-update` will replace the binary again.)
+
+FreeBSD's wpa_supplicant is built without `bgscan`, so it never scans while
+connected and never looks for a better AP. `tools/roam/bwn_roamd` (with
+the rc.d script `bwn_roamd.rc`) triggers a scan every 300 s, or every 30 s
+when the signal is below −67 dBm; wpa_supplicant then moves to a better AP
+on its own. Note that net80211 answers scan requests from its cache for
+60 s after a scan.
 
 ## Known limitations
 
 - MCS13–15 almost never succeed; rate control settles on MCS12.
 - PHY TX errors rise at high MCS; occasionally a "HW reset: PHY TX errors".
-  N-PHY calibration only runs at init (no periodic recalibration yet).
-- ~25 % of aggregates get no Block-ACK (possibly firmware 666).
+  TX IQ/LO calibration does not produce usable results (see 14).
+- Switching between 20 and 40 MHz (e.g. at the start and end of every scan)
+  does a full core re-init including firmware upload (~150 ms each).
+- ~15–25 % of aggregates get no Block-ACK. Firmware 784
+  (broadcom-wl-6.30.163.46, cut with b43-fwcutter) works as a drop-in
+  replacement but made no measurable difference.
 - 2.4 GHz RX frame error rate jumps at MCS4+.
-- RSSI / noise reporting is wrong (SNR shown as dBm).
+- No noise floor measurement on N-PHY (fixed value).
 - Many tunables and debug sysctls left in from the analysis; needs cleanup
   before upstreaming.
 
@@ -160,6 +221,10 @@ ifconfig wlan0 media autoselect mode auto
 | `ampdu_hold` / `ampdu_retries` | 8 / 16 | A-MPDU batching / software retries |
 | `fifofix` | 0 | brcmsmac TX FIFO sizes (automatic with `ampdutx`) |
 | `rxfer` | 0 | pass bad-FCS frames to count per-rate frame error rate |
+| `rssi2x` | 1 | report SNR in 0.5 dB units as net80211 expects |
+| `chanfix` | 7 | brcmsmac channel settings (1 spuravoid, 2 crsminu, 4 BSELU20) |
+| `nphy_txcal_fixes` | 0 | TX IQ/LO calibration fixes (experimental) |
+| `percal` / `percal_int` | 0 / 300 | periodic N-PHY recalibration (experimental) |
 
 Debug sysctls: `dev.bwn.0.ifs` (IFS/slot), `dev.bwn.0.macstat` (raw ucode
 MAC statistics, same layout as brcmsmac `struct macstat`), `dev.bwn.0.txfifo`,

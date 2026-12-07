@@ -1,0 +1,9 @@
+--- a/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.h
++++ b/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.h
+@@ -178,5 +178,6 @@
+ extern	void bwn_nphy_op_switch_analog(struct bwn_mac *mac, bool on);
+ extern	int bwn_nphy_op_switch_channel(struct bwn_mac *mac, unsigned int new_channel);
+ extern	unsigned int bwn_nphy_op_get_default_chan(struct bwn_mac *mac);
++extern	int bwn_nphy_perical(struct bwn_mac *mac, int rxtype, int *rxerr);
+ 
+ #endif	/* __IF_BWN_PHY_N_CORE_H__ */

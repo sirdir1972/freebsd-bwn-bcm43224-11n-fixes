@@ -46,7 +46,7 @@
  	0)
  
  struct bwn_tx_radiotap_header {
-@@ -585,12 +596,56 @@
+@@ -585,12 +596,60 @@
  	u_int16_t			wt_chan_flags;
  	u_int8_t			wt_txpower;
  	u_int8_t			wt_antenna;
@@ -100,10 +100,14 @@
 +	uint64_t			tx_ampdu_hold;
 +	uint64_t			tx_lost_intr;
 +	uint64_t			phy_txerr;
++	uint64_t			percal_ok;
++	uint64_t			percal_err;
++	uint64_t			percal_rxok;
++	uint64_t			percal_last_us;
  };
  
  /* Noise Calculation (Link Quality) */
-@@ -609,6 +664,9 @@
+@@ -609,6 +668,9 @@
  #define	BWN_DMADESC_METATYPE_HEADER	0
  #define	BWN_DMADESC_METATYPE_BODY	1
  	uint8_t				mt_islast;
@@ -113,7 +117,7 @@
  };
  
  #define	BWN_DMAINTR_FATALMASK	\
-@@ -948,6 +1006,9 @@
+@@ -948,6 +1010,9 @@
  	struct bwn_stats		mac_stats;
  	uint32_t			mac_reason_intr;
  	uint32_t			mac_reason[6];
@@ -123,7 +127,17 @@
  	uint32_t			mac_intr_mask;
  	int				mac_suspended;
  
-@@ -1012,6 +1073,20 @@
+@@ -964,6 +1029,9 @@
+ 	struct bwn_key			mac_key[58];
+ 
+ 	unsigned int			mac_task_state;
++	uint32_t			mac_percal_freq;	/* chan of last percal */
++	uint32_t			mac_percal_flags;
++	int				mac_percal_ticks;	/* ticks of last percal */
+ 	struct task			mac_intrtask;
+ 	struct task			mac_hwreset;
+ 	struct task			mac_txpower;
+@@ -1012,6 +1080,20 @@
  	BWN_QUIRK_NODMA			= (1<<1),
  };
  
@@ -144,7 +158,7 @@
  struct bwn_softc {
  	device_t			sc_dev;
  	struct bhnd_board_info		sc_board_info;
-@@ -1056,6 +1131,22 @@
+@@ -1056,6 +1138,22 @@
  
  	int				sc_rx_rate;
  	int				sc_tx_rate;
@@ -167,7 +181,7 @@
  
  	int				sc_led_blinking;
  	int				sc_led_ticks;
-@@ -1105,6 +1196,8 @@
+@@ -1105,6 +1203,8 @@
  {
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
  
@@ -176,7 +190,7 @@
  	return !! (IEEE80211_IS_CHAN_HT40(ic->ic_curchan));
  }
  
-@@ -1113,7 +1206,11 @@
+@@ -1113,7 +1213,11 @@
  {
  
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
@@ -189,7 +203,7 @@
  	return ic->ic_curchan->ic_freq;
  }
  
-@@ -1121,7 +1218,10 @@
+@@ -1121,7 +1225,10 @@
  bwn_get_chan_centre_freq(struct bwn_mac *mac, struct ieee80211_channel *chan)
  {
  

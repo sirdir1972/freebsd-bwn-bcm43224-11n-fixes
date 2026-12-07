@@ -1,0 +1,145 @@
+--- a/sys/dev/bwn/if_bwnvar.h
++++ b/sys/dev/bwn/if_bwnvar.h
+@@ -308,6 +308,10 @@
+ 	uint8_t				im;
+ 	uint8_t				ampdu;
+ 	uint8_t				ack;
++	/* A-MPDU block-ack info (second status pair) */
++	uint8_t				ba_valid;
++	uint16_t			ba_start;
++	uint64_t			ba_bitmap;
+ };
+ 
+ #define	BWN_TXCTL_PA3DB			0x40
+@@ -555,6 +559,7 @@
+ 	(1 << IEEE80211_RADIOTAP_ANTENNA)	| \
+ 	(1 << IEEE80211_RADIOTAP_DBM_ANTSIGNAL)	| \
+ 	(1 << IEEE80211_RADIOTAP_DBM_ANTNOISE)	| \
++	(1 << IEEE80211_RADIOTAP_MCS)		| \
+ 	0)
+ 
+ struct bwn_rx_radiotap_header {
+@@ -567,6 +572,9 @@
+ 	int8_t				wr_antsignal;
+ 	int8_t				wr_antnoise;
+ 	u_int8_t			wr_antenna;
++	u_int8_t			wr_mcs_known;
++	u_int8_t			wr_mcs_flags;
++	u_int8_t			wr_mcs_index;
+ } __packed __aligned(8);
+ 
+ #define	BWN_TX_RADIOTAP_PRESENT (		\
+@@ -575,6 +583,7 @@
+ 	(1 << IEEE80211_RADIOTAP_CHANNEL)	| \
+ 	(1 << IEEE80211_RADIOTAP_DBM_TX_POWER)	| \
+ 	(1 << IEEE80211_RADIOTAP_ANTENNA)	| \
++	(1 << IEEE80211_RADIOTAP_MCS)		| \
+ 	0)
+ 
+ struct bwn_tx_radiotap_header {
+@@ -585,12 +594,51 @@
+ 	u_int16_t			wt_chan_flags;
+ 	u_int8_t			wt_txpower;
+ 	u_int8_t			wt_antenna;
++	u_int8_t			wt_mcs_known;
++	u_int8_t			wt_mcs_flags;
++	u_int8_t			wt_mcs_index;
+ } __packed;
+ 
+ struct bwn_stats {
+ 	int32_t				rtsfail;
+ 	int32_t				rts;
+ 	int32_t				link_noise;
++	uint64_t			tx_completed;
++	uint64_t			tx_acked;
++	uint64_t			tx_noack;
++	uint64_t			tx_retries;
++	uint64_t			tx_enqueue_fail;
++	uint64_t			tx_crypto_fail;
++	uint64_t			tx_start_fail;
++	uint64_t			tx_hdr_fail;
++	uint64_t			tx_protection_nomem;
++	uint64_t			tx_dma_header_map_fail;
++	uint64_t			tx_dma_body_map_fail;
++	uint64_t			tx_dma_defrag_fail;
++	uint64_t			tx_unsupported_mcs;
++	uint64_t			tx_bad_ac;
++	uint64_t			tx_cck_on_5g;
++	uint64_t			rx_ring_overflow;
++	int64_t				rx_pwr0_sum;
++	int64_t				rx_pwr1_sum;
++	int64_t				rx_pwr2_sum;
++	uint64_t			rx_pwr_cnt;
++	uint64_t			rx_fer_ok[22];
++	uint64_t			rx_fer_bad[22];
++	uint64_t			rx_frames;
++	uint64_t			rx_drops;
++	uint64_t			rx_fcs;
++	uint64_t			rx_decrypt;
++	uint64_t			rx_plcp;
++	uint64_t			rx_unsupported;
++	uint64_t			tx_ampdu_aggr;	/* aggregates sent */
++	uint64_t			tx_ampdu_mpdus;	/* MPDUs in aggregates */
++	uint64_t			tx_ampdu_acked;
++	uint64_t			tx_ampdu_retry;
++	uint64_t			tx_ampdu_drop;
++	uint64_t			tx_ampdu_noba;	/* aggregate without BA */
++	uint64_t			tx_ampdu_bar;
++	uint64_t			tx_ampdu_badstat;
+ };
+ 
+ /* Noise Calculation (Link Quality) */
+@@ -609,6 +657,9 @@
+ #define	BWN_DMADESC_METATYPE_HEADER	0
+ #define	BWN_DMADESC_METATYPE_BODY	1
+ 	uint8_t				mt_islast;
++	uint8_t				mt_rcidx;
++	uint8_t				mt_ampdu;	/* TXC_AMPDU position */
++	uint16_t			mt_seq;
+ };
+ 
+ #define	BWN_DMAINTR_FATALMASK	\
+@@ -1010,6 +1061,20 @@
+ 	 * DMA is unsupported on this device; PIO should be used instead.
+ 	 */
+ 	BWN_QUIRK_NODMA			= (1<<1),
++};
++
++#define	BWN_RC_MAXRATES		16
++#define	BWN_RC_NONE		0xff
++struct bwn_rc {
++	struct ieee80211_node	*ni;
++	int			nrates, ht, htsig, lgsig;
++	uint8_t			rate[BWN_RC_MAXRATES];
++	uint32_t		att[BWN_RC_MAXRATES];
++	uint32_t		succ[BWN_RC_MAXRATES];
++	int			prob[BWN_RC_MAXRATES];	/* 0..1000, -1 unknown */
++	uint32_t		sample_skip[BWN_RC_MAXRATES];
++	int			best, besttp, sample_cnt, sample_next;
++	int			last_update;
+ };
+ 
+ struct bwn_softc {
+@@ -1056,6 +1121,22 @@
+ 
+ 	int				sc_rx_rate;
+ 	int				sc_tx_rate;
++	struct bwn_rc			sc_rc;
++	uint8_t				sc_rc_curidx;
++	/* TX A-MPDU state for the frame being built (bwn_set_txhdr) */
++	uint8_t				sc_ampdu_pos;
++	uint8_t				sc_ampdu_rate;
++	uint8_t				sc_ampdu_rcidx;
++	uint8_t				sc_ampdu_n;
++	uint32_t			sc_ampdu_len;
++#define	BWN_MAX_BAR		8
++	struct {
++		struct ieee80211_node	*ni;
++		uint8_t			tid;
++		uint16_t		seq;
++	}				sc_bar[BWN_MAX_BAR];
++	int				sc_nbar;
++	struct task			sc_bar_task;
+ 
+ 	int				sc_led_blinking;
+ 	int				sc_led_ticks;

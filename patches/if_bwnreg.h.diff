@@ -1,0 +1,11 @@
+--- a/sys/dev/bwn/if_bwnreg.h
++++ b/sys/dev/bwn/if_bwnreg.h
+@@ -407,7 +407,7 @@
+ #define	BWN_DMA0_RX_FRAMEOFFSET_FW598	38
+ 
+ #define	BWN_TXRING_SLOTS		64
+-#define	BWN_RXRING_SLOTS		64
++#define	BWN_RXRING_SLOTS		256	/* b43 uses 256; 64 overflowed at ~1k pkt/s */
+ #define	BWN_DMA0_RX_BUFFERSIZE_FW351	(IEEE80211_MAX_LEN + BWN_DMA0_RX_FRAMEOFFSET_FW351)
+ #define	BWN_DMA0_RX_BUFFERSIZE_FW598	(IEEE80211_MAX_LEN + BWN_DMA0_RX_FRAMEOFFSET_FW598)
+ 

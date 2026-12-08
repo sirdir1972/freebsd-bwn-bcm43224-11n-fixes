@@ -185,6 +185,19 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, pwsearch, CTLFLAG_RWTUN, &bwn_pwsearch, 0,
 static int	bwn_pwstep = 10;
 SYSCTL_INT(_hw_bwn, OID_AUTO, pwstep, CTLFLAG_RWTUN, &bwn_pwstep, 0,
     "TX power search: gain index steps between levels (~0.5 dB each)");
+static int	bwn_ampdu_maxsmall = 4;
+SYSCTL_INT(_hw_bwn, OID_AUTO, ampdu_maxsmall, CTLFLAG_RWTUN,
+    &bwn_ampdu_maxsmall, 0, "A-MPDU: at most this many MPDUs when they "
+    "average < 400 bytes (long aggregates of TCP ACKs underflow the TX "
+    "FIFO = PHY TX errors); 0 = no limit");
+static int	bwn_txerr_window = 10;
+SYSCTL_INT(_hw_bwn, OID_AUTO, txerr_window, CTLFLAG_RWTUN, &bwn_txerr_window,
+    0, "restart the MAC only if 1000 PHY TX errors happen within this many "
+    "seconds (0 = count forever, as b43)");
+static int	bwn_sgimax = 13;
+SYSCTL_INT(_hw_bwn, OID_AUTO, sgimax, CTLFLAG_RWTUN, &bwn_sgimax, 0,
+    "highest MCS sent with short GI (MCS14/15 with SGI cause PHY TX errors "
+    "and periodic HW resets)");
 static int	bwn_btshare_gpio = 1;
 SYSCTL_INT(_hw_bwn, OID_AUTO, btshare_gpio, CTLFLAG_RDTUN, &bwn_btshare_gpio, 0,
     "boards with BT_SHARE_ANT0: let the ucode drive GPIO 7 (WLAN side of "
@@ -5658,6 +5671,17 @@ bwn_intrtask(void *arg, int npending)
 	if (mac->mac_reason_intr & BWN_INTR_PHY_TXERR) {
 		DPRINTF(sc, BWN_DEBUG_INTR, "%s: PHY trans error\n", __func__);
 		mac->mac_stats.phy_txerr++;
+		/*
+		 * A few PHY TX errors per second under load are normal on
+		 * this chip (brcmsmac only counts them); only a burst should
+		 * cost a full restart.
+		 */
+		if (bwn_txerr_window > 0 &&
+		    (u_int)(ticks - mac->mac_txerr_ticks) >
+		    (u_int)bwn_txerr_window * hz) {
+			mac->mac_txerr_ticks = ticks;
+			mac->mac_phy.txerrors = BWN_TXERROR_MAX;
+		}
 		mac->mac_phy.txerrors--;
 		if (mac->mac_phy.txerrors == 0) {
 			mac->mac_phy.txerrors = BWN_TXERROR_MAX;
@@ -7201,7 +7225,8 @@ bwn_set_txhdr(struct bwn_mac *mac, struct ieee80211_node *ni,
 		if (bwn_ht40tx && phy->type == BWN_PHYTYPE_N &&
 		    bwn_is_40mhz(mac) && ni != NULL && ni->ni_chw == NET80211_STA_RX_BW_40)
 			tx40 = 1;
-		if (bwn_sgitx && ni != NULL && (ni->ni_htcap &
+		if (bwn_sgitx && mcs <= bwn_sgimax && ni != NULL &&
+		    (ni->ni_htcap &
 		    ((tx40 & 1) ? IEEE80211_HTCAP_SHORTGI40 :
 		    IEEE80211_HTCAP_SHORTGI20)))
 			tx40 |= 2;
@@ -9655,6 +9680,16 @@ bwn_tx_ampdu(struct bwn_softc *sc, struct ieee80211_node *ni, struct mbuf *m0)
 			break;
 		}
 		l = mn->m_pkthdr.len + IEEE80211_CRC_LEN;
+		/*
+		 * Each MPDU is a separate DMA transfer; tiny MPDUs at high
+		 * MCS take only a few us on air and the TX FIFO underflows
+		 * (reported as PHY TX errors).
+		 */
+		if (bwn_ampdu_maxsmall > 0 && n >= bwn_ampdu_maxsmall &&
+		    total < (uint32_t)n * 400) {
+			mbufq_prepend(&sc->sc_snd, mn);
+			break;
+		}
 		if (roundup(total, 4) + 4 + l > maxlen || n >= BWN_AMPDU_MAX) {
 			mbufq_prepend(&sc->sc_snd, mn);
 			break;

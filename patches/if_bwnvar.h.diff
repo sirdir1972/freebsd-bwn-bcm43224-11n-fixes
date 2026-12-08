@@ -117,8 +117,11 @@
  };
  
  #define	BWN_DMAINTR_FATALMASK	\
-@@ -948,6 +1010,9 @@
+@@ -946,8 +1008,12 @@
+ 	struct bwn_noise		mac_noise;
+ 	struct bwn_phy			mac_phy;
  	struct bwn_stats		mac_stats;
++	int				mac_txerr_ticks;	/* PHY TX error window start */
  	uint32_t			mac_reason_intr;
  	uint32_t			mac_reason[6];
 +	/* written by the interrupt filter, consumed by bwn_intrtask */
@@ -127,7 +130,7 @@
  	uint32_t			mac_intr_mask;
  	int				mac_suspended;
  
-@@ -964,6 +1029,9 @@
+@@ -964,6 +1030,9 @@
  	struct bwn_key			mac_key[58];
  
  	unsigned int			mac_task_state;
@@ -137,12 +140,10 @@
  	struct task			mac_intrtask;
  	struct task			mac_hwreset;
  	struct task			mac_txpower;
-@@ -1010,6 +1078,33 @@
- 	 * DMA is unsupported on this device; PIO should be used instead.
- 	 */
+@@ -1012,6 +1081,33 @@
  	BWN_QUIRK_NODMA			= (1<<1),
-+};
-+
+ };
+ 
 +#define	BWN_RC_MAXRATES		16
 +#define	BWN_RC_NONE		0xff
 +struct bwn_rc {
@@ -168,10 +169,12 @@
 +	int			tp[BWN_PW_LEVELS];
 +	int			valid[BWN_PW_LEVELS];
 +	int			prob[BWN_PW_LEVELS][BWN_RC_MAXRATES];
- };
- 
++};
++
  struct bwn_softc {
-@@ -1056,6 +1151,24 @@
+ 	device_t			sc_dev;
+ 	struct bhnd_board_info		sc_board_info;
+@@ -1056,6 +1152,24 @@
  
  	int				sc_rx_rate;
  	int				sc_tx_rate;
@@ -196,7 +199,7 @@
  
  	int				sc_led_blinking;
  	int				sc_led_ticks;
-@@ -1105,6 +1218,8 @@
+@@ -1105,6 +1219,8 @@
  {
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
  
@@ -205,7 +208,7 @@
  	return !! (IEEE80211_IS_CHAN_HT40(ic->ic_curchan));
  }
  
-@@ -1113,7 +1228,11 @@
+@@ -1113,7 +1229,11 @@
  {
  
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
@@ -218,7 +221,7 @@
  	return ic->ic_curchan->ic_freq;
  }
  
-@@ -1121,7 +1240,10 @@
+@@ -1121,7 +1241,10 @@
  bwn_get_chan_centre_freq(struct bwn_mac *mac, struct ieee80211_channel *chan)
  {
  

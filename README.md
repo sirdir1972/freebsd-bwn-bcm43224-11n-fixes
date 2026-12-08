@@ -147,6 +147,22 @@ used as the reference.
     uses MCS12/13 with ~8 % frame errors instead of 90–100 %. 5 GHz is
     unchanged. Bluetooth itself was not tested with a paired device yet.
     brcmsmac does not handle this either.
+18. **"HW reset: PHY TX errors" every few minutes under load.** The PHY TX
+    error interrupt is a TX FIFO underflow: the counter matches the ucode's
+    `txfunfl` statistics 1:1 (`dev.bwn.0.macstat`). Three fixes:
+    - bwn (like b43) restarted the whole MAC after 1000 errors *in total*,
+      however slowly they came. That meant a reset with dropped frames every
+      few minutes of traffic. brcmsmac only counts them. Now a restart
+      happens only on a burst: 1000 within `hw.bwn.txerr_window` (10 s).
+    - During downloads the TX side sends aggregates of tiny TCP ACKs. At
+      high MCS each MPDU takes only a few µs on air, and its DMA transfer
+      doesn't keep up: ~60–90 underflows/s. A-MPDUs of small MPDUs (average
+      < 400 bytes) are now limited to 4 (`hw.bwn.ampdu_maxsmall`); this is the
+      same idea as brcmsmac's per-MCS `mcs2ampdu_table`. Result: 0 underflows
+      during download, download equal or slightly faster.
+    - Short GI at MCS14/15 causes underflows too (and those rates fail
+      anyway). Short GI is now used up to MCS13 only (`hw.bwn.sgimax`).
+    10-minute soak test: ~2200 → ~50 PHY TX errors per minute, 0 resets.
 
 ## Roaming between access points (wpa_supplicant)
 
@@ -194,11 +210,10 @@ on its own. Note that net80211 answers scan requests from its cache for
   MCS12 in the other direction (MCS12: 8880 frames received, MCS13: 22). So
   most likely this is the 2x2 channel at the test spot, not a header bug: the
   HT-SIG, L-SIG length and phyctl values were checked against brcmsmac.
-  With short GI, MCS14/15 also cause PHY TX errors.
-- PHY TX errors rise at high MCS; occasionally a "HW reset: PHY TX errors".
-  TX IQ/LO calibration does not produce usable results (see 14).
-- Occasional "HW reset: PHY TX errors" under heavy load, sometimes followed
-  by a short disconnect.
+  With short GI, MCS14/15 also cause PHY TX errors (18).
+- A few dozen PHY TX errors (TX FIFO underflows) per minute remain under
+  load; they are harmless since (18). TX IQ/LO calibration does not produce
+  usable results (see 14).
 - ~15–25 % of aggregates get no Block-ACK. Firmware 784
   (broadcom-wl-6.30.163.46, cut with b43-fwcutter) works as a drop-in
   replacement but made no measurable difference.
@@ -280,6 +295,9 @@ ifconfig wlan0 media autoselect mode auto
 | `percal` / `percal_int` | 0 / 300 | periodic N-PHY recalibration (experimental) |
 | `fastbw` | 1 | 20/40 MHz switch by PHY reset + PHY init (also a sysctl) |
 | `pwsearch` / `pwstep` | 1 / 10 | TX power search (16); gain index steps per level (~0.5 dB each) |
+| `sgimax` | 13 | highest MCS sent with short GI (18) |
+| `ampdu_maxsmall` | 4 | max MPDUs per A-MPDU when they average < 400 bytes (18) |
+| `txerr_window` | 10 | restart only after 1000 PHY TX errors within this many seconds; 0 = b43 behaviour (18) |
 | `btshare_gpio` | 1 | drive GPIO 7 (antenna 0 BT/WLAN switch) on `BT_SHARE_ANT0` boards (17) |
 | `pwc1start` | 3 | 5 GHz start level of the extra core-1 offset (× `pwstep`) |
 | `rc_fix` | −1 | fixed MCS for tests (−1 = rate control) |

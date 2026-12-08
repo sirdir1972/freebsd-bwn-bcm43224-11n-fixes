@@ -1008,6 +1008,7 @@ struct bwn_mac {
 	struct bwn_noise		mac_noise;
 	struct bwn_phy			mac_phy;
 	struct bwn_stats		mac_stats;
+	int				mac_txerr_ticks;	/* PHY TX error window start */
 	uint32_t			mac_reason_intr;
 	uint32_t			mac_reason[6];
 	/* written by the interrupt filter, consumed by bwn_intrtask */

@@ -4,8 +4,8 @@
 # better BSS of the same ESS after each scan.
 IF=${1:-wlan0}
 TH=${ROAM_TH:--67}        # dBm: below this, scan often
-SHORT=${ROAM_SHORT:-30}
-LONG=${ROAM_LONG:-300}
+SHORT=${ROAM_SHORT:-20}
+LONG=${ROAM_LONG:-60}
 last=0; prev=""
 while :; do
 	st=$(wpa_cli -i "$IF" status 2>/dev/null)

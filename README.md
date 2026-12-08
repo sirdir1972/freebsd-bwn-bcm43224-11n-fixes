@@ -197,10 +197,11 @@ cd usr.sbin/wpa && make && sudo install -m 555 \
 
 FreeBSD's wpa_supplicant is built without `bgscan`, so it never scans while
 connected and never looks for a better AP. `tools/roam/bwn_roamd` (with
-the rc.d script `bwn_roamd.rc`) triggers a scan every 300 s, or every 30 s
+the rc.d script `bwn_roamd.rc`) triggers a scan every 60 s, or every 20 s
 when the signal is below −67 dBm; wpa_supplicant then moves to a better AP
-on its own. Note that net80211 answers scan requests from its cache for
-60 s after a scan.
+on its own. net80211 answers scan requests from its cache for 60 s after a
+scan, so shorten that: `scanvalid 15` in `ifconfig_wlan0`
+(e.g. `ifconfig_wlan0="WPA DHCP ht ampdurx scanvalid 15"`).
 
 ## Known limitations
 

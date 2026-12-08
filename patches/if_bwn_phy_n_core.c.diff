@@ -283,10 +283,11 @@
  		if (brsh >= 0) {
 -			b = (qq << (31 - qq_nbits));
 -			tmp = ii >> brsh;
-+			denominator = ii >> brsh;
- 		} else {
+-		} else {
 -			b = (qq << (31 - qq_nbits));
 -			tmp = ii << -brsh;
++			denominator = ii >> brsh;
++		} else {
 +			denominator = (uint64_t)ii << -brsh;
  		}
 -		if (tmp == 0) {
@@ -427,7 +428,7 @@
  	else
  		error = bwn_nphy_tx_tone(mac, freq, 250, true, false, false);
  
-@@ -5713,10 +5863,20 @@
+@@ -5713,9 +5863,19 @@
  			BWN_PHY_WRITE(mac, BWN_NPHY_IQLOCAL_CMD, cmd);
  			for (i = 0; i < 2000; i++) {
  				tmp = BWN_PHY_READ(mac, BWN_NPHY_IQLOCAL_CMD);
@@ -435,7 +436,7 @@
 +				if (fixes ? (tmp & 0xC000) == 0 : (tmp & 0xC000) != 0)	/* brcmsmac: wait until busy bits clear */
  					break;
  				DELAY(10);
- 			}
++			}
 +			if (i == 2000) {
 +				BWN_ERRPRINTF(mac->mac_sc,
 +				    "TX IQ calibration command %#x timed out\n", cmd);
@@ -445,10 +446,9 @@
 +				nphy->txiqlocal_coeffsvalid = false;
 +				error = -ETIMEDOUT;
 +				goto cleanup;
-+			}
+ 			}
  
  			bwn_ntab_read_bulk(mac, BWN_NTAB16(15, 96), length,
- 						buffer);
 @@ -5733,8 +5893,14 @@
  		last = (mac->mac_phy.rev < 3) ? 6 : 7;
  
@@ -572,8 +572,8 @@
 +	BWN_RF_WRITE(mac, rxbase | B2056_RX_RXSPARE2, 0);
 +	BWN_RF_WRITE(mac, txbase | B2056_TX_RXIQCAL_TXMUX, 0x6);
 +	BWN_RF_WRITE(mac, rxbase | B2056_RX_RXIQCAL_RXMUX, 0x6);
-+}
-+
+ }
+ 
 +static void
 +bwn_nphy_rev6_rxcal_cleanup(struct bwn_mac *mac, unsigned int core,
 +    const struct bwn_nphy_rev6_rxcal_save *save)
@@ -657,8 +657,8 @@
 +		bbmult = (bbmult & 0xff00) | (gain & 0xff);
 +	bwn_ntab_write(mac, BWN_NTAB16(15, 87), bbmult);
 +	return (true);
- }
- 
++}
++
 +static bool
 +bwn_nphy_rev6_rxcal_gainctrl(struct bwn_mac *mac, unsigned int core,
 +    const struct bwn_nphy_rev6_txsave *txsaved)
@@ -948,15 +948,40 @@
  	if (mac->mac_phy.rev >= 3) {
  		uint8_t extpa_gain2g, extpa_gain5g;
  
-@@ -6741,6 +7287,7 @@
+@@ -6741,6 +7287,32 @@
  
  		nphy->ipa2g_on = (extpa_gain2g == 2);
  		nphy->ipa5g_on = (extpa_gain5g == 2);
 +		device_printf(sc->sc_dev, "N-PHY: extpagain2g=%u extpagain5g=%u ipa2g=%d ipa5g=%d\n", extpa_gain2g, extpa_gain5g, nphy->ipa2g_on, nphy->ipa5g_on);
++		{
++			/* Diagnostics: antenna / FEM related SPROM values. */
++			static const char *vars[] = { "antswctl2g",
++			    "antswctl5g", "antswitch", "aa2g", "aa5g", "ag0",
++			    "ag1", "rxchain", "txchain", "elna2g", "elna5g",
++			    "triso2g", "triso5g", "tssipos2g", "pdetrange2g" };
++			char line[256];
++			int k, len = 0;
++			uint8_t v;
++
++			for (k = 0; k < (int)nitems(vars); k++) {
++				if (bhnd_nvram_getvar_uint8(sc->sc_dev, vars[k],
++				    &v) == 0)
++					len += snprintf(line + len,
++					    sizeof(line) - len, " %s=%u",
++					    vars[k], v);
++				else
++					len += snprintf(line + len,
++					    sizeof(line) - len, " %s=-",
++					    vars[k]);
++				if (len >= (int)sizeof(line))
++					break;
++			}
++			device_printf(sc->sc_dev, "N-PHY SPROM:%s\n", line);
++		}
  	}
  
  	return (0);
-@@ -6937,4 +7484,105 @@
+@@ -6937,4 +7509,105 @@
  		return 1;
  	return 36;
  }

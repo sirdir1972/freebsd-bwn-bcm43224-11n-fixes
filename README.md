@@ -21,7 +21,7 @@ TCP throughput, iperf3, one stream, same laptop and AP:
 | 5 GHz (ch 40, HT40, 2x2) download | not usable (stuck at 6 Mbit/s rate) | **35–46 Mbit/s** |
 | 5 GHz (ch 40, HT40, 2x2) upload | ~2 Mbit/s | **54–68 Mbit/s** |
 | 5 GHz (ch 40, HT20) download / upload | – | 29 / 38 Mbit/s |
-| 2.4 GHz (ch 11, HT20) download / upload | 2–3 / ~3 Mbit/s | 14–19 / 10–14 Mbit/s |
+| 2.4 GHz (ch 11, HT20) download / upload | 2–3 / ~3 Mbit/s | 14–19 / 10–14 Mbit/s; **16–22 / 11–17** with the antenna fix (17) |
 | 5 GHz (ch 128, HT40, second AP) download / upload | – | **62–90 / 71–84 Mbit/s**; upload **88–94** with the TX power search (16) |
 
 The 5 GHz channel in these tests was busy with other clients. On a
@@ -132,6 +132,21 @@ used as the reference.
     (`hw.bwn.pwc1start`), because MCS12 already succeeds at ~98 % on every
     level and so the throughput metric hardly separates them. Upload on
     ch 128: ~76 → 88–94 Mbit/s.
+17. **Antenna 0 switched to Bluetooth on 2.4 GHz.** On this board, antenna 0
+    is shared with the Bluetooth module (board flags `BT_SHARE_ANT0`,
+    `FEM_BT`, `BTC3WIRE`). The switch is driven by **GPIO 7**. The ucode sets
+    bit 7 in `psm_gpio_out` (0x49C), but bwn (like b43) only enabled GPIO 0–3
+    in `psm_gpio_oe` (0x49E). So GPIO 7 never went high, the switch stayed on
+    the Bluetooth side, and core 0 received **~16 dB weaker** on 2.4 GHz only
+    (-77 vs -61 dBm; on 5 GHz both cores were equal). With one usable antenna
+    there is no RX diversity, and 16/64-QAM fails. That was the "2.4 GHz RX
+    cliff at MCS4+" (5 GHz with only core 1 enabled showed the same frame
+    error pattern). GPIO 4 is the Bluetooth chip's activity line (an input).
+    Fix: on `BT_SHARE_ANT0` boards GPIO 7 is handed to the ucode
+    (`hw.bwn.btshare_gpio`, default 1). Core 0 then gets -60 dBm, and the AP
+    uses MCS12/13 with ~8 % frame errors instead of 90–100 %. 5 GHz is
+    unchanged. Bluetooth itself was not tested with a paired device yet.
+    brcmsmac does not handle this either.
 
 ## Roaming between access points (wpa_supplicant)
 
@@ -187,7 +202,8 @@ on its own. Note that net80211 answers scan requests from its cache for
 - ~15–25 % of aggregates get no Block-ACK. Firmware 784
   (broadcom-wl-6.30.163.46, cut with b43-fwcutter) works as a drop-in
   replacement but made no measurable difference.
-- 2.4 GHz RX frame error rate jumps at MCS4+.
+- Bluetooth with the antenna fix (17) has not been tested with a paired
+  device yet.
 - No noise floor measurement on N-PHY (fixed value).
 - Hardware TX power control (`hw.bwn.nphy_txpwrctrl=1`) is broken: with it
   on, no rate gets through. The per-rate power offsets are never filled in
@@ -264,6 +280,7 @@ ifconfig wlan0 media autoselect mode auto
 | `percal` / `percal_int` | 0 / 300 | periodic N-PHY recalibration (experimental) |
 | `fastbw` | 1 | 20/40 MHz switch by PHY reset + PHY init (also a sysctl) |
 | `pwsearch` / `pwstep` | 1 / 10 | TX power search (16); gain index steps per level (~0.5 dB each) |
+| `btshare_gpio` | 1 | drive GPIO 7 (antenna 0 BT/WLAN switch) on `BT_SHARE_ANT0` boards (17) |
 | `pwc1start` | 3 | 5 GHz start level of the extra core-1 offset (× `pwstep`) |
 | `rc_fix` | −1 | fixed MCS for tests (−1 = rate control) |
 
@@ -272,7 +289,9 @@ MAC statistics, same layout as brcmsmac `struct macstat`), `dev.bwn.0.txfifo`,
 `dev.bwn.0.rc`, `dev.bwn.0.tx_ampdu_*`, `dev.bwn.0.txring`,
 `dev.bwn.0.phy_txerr`, `dev.bwn.0.tx_ht40`, `dev.bwn.0.rx_fer` (RX frames per
 rate, MCS0–15), `dev.bwn.0.txpi` (TX gain index per core; write `N` or
-`N/M`, `-1` = default).
+`N/M`, `-1` = default), `hw.bwn.rxfer_me` (count `rx_fer` only for frames
+addressed to us), `dev.bwn.0.gpio` / `dev.bwn.0.gpio_oe` (GPIO pins, PSM GPIO
+registers; `gpio_oe` is writable).
 `tools/w80211stats.c` dumps the net80211 statistics.
 
 ## License

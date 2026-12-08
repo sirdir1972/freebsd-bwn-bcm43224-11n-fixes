@@ -7288,6 +7288,31 @@ bwn_nphy_op_prepare_structs(struct bwn_mac *mac)
 		nphy->ipa2g_on = (extpa_gain2g == 2);
 		nphy->ipa5g_on = (extpa_gain5g == 2);
 		device_printf(sc->sc_dev, "N-PHY: extpagain2g=%u extpagain5g=%u ipa2g=%d ipa5g=%d\n", extpa_gain2g, extpa_gain5g, nphy->ipa2g_on, nphy->ipa5g_on);
+		{
+			/* Diagnostics: antenna / FEM related SPROM values. */
+			static const char *vars[] = { "antswctl2g",
+			    "antswctl5g", "antswitch", "aa2g", "aa5g", "ag0",
+			    "ag1", "rxchain", "txchain", "elna2g", "elna5g",
+			    "triso2g", "triso5g", "tssipos2g", "pdetrange2g" };
+			char line[256];
+			int k, len = 0;
+			uint8_t v;
+
+			for (k = 0; k < (int)nitems(vars); k++) {
+				if (bhnd_nvram_getvar_uint8(sc->sc_dev, vars[k],
+				    &v) == 0)
+					len += snprintf(line + len,
+					    sizeof(line) - len, " %s=%u",
+					    vars[k], v);
+				else
+					len += snprintf(line + len,
+					    sizeof(line) - len, " %s=-",
+					    vars[k]);
+				if (len >= (int)sizeof(line))
+					break;
+			}
+			device_printf(sc->sc_dev, "N-PHY SPROM:%s\n", line);
+		}
 	}
 
 	return (0);

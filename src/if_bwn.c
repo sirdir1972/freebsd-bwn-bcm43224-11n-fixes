@@ -114,9 +114,14 @@ static int	bwn_bfp = 0;		/* use "Bad Frames Preemption" */
 SYSCTL_INT(_hw_bwn, OID_AUTO, bfp, CTLFLAG_RW, &bwn_bfp, 0,
     "uses Bad Frames Preemption");
 static int	bwn_rxfer = 0;		/* pass bad-FCS frames to count per-rate FER */
+static int	bwn_rxfer_me = 0;	/* count only frames addressed to us */
+SYSCTL_INT(_hw_bwn, OID_AUTO, rxfer_me, CTLFLAG_RWTUN, &bwn_rxfer_me, 0,
+    "rx_fer: count only frames whose addr1 is our address");
 SYSCTL_INT(_hw_bwn, OID_AUTO, rxfer, CTLFLAG_RDTUN, &bwn_rxfer, 0,
     "count per-rate RX frame error rate (passes bad-FCS frames, then drops them)");
 static int	bwn_sysctl_rxfer(SYSCTL_HANDLER_ARGS);
+static int	bwn_sysctl_gpio(SYSCTL_HANDLER_ARGS);
+static int	bwn_sysctl_gpio_oe(SYSCTL_HANDLER_ARGS);
 static int	bwn_rc_enable = 1;	/* driver throughput-based rate control */
 SYSCTL_INT(_hw_bwn, OID_AUTO, rc, CTLFLAG_RWTUN, &bwn_rc_enable, 0,
     "use bwn throughput-based TX rate control instead of net80211 AMRR (STA)");
@@ -180,6 +185,10 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, pwsearch, CTLFLAG_RWTUN, &bwn_pwsearch, 0,
 static int	bwn_pwstep = 10;
 SYSCTL_INT(_hw_bwn, OID_AUTO, pwstep, CTLFLAG_RWTUN, &bwn_pwstep, 0,
     "TX power search: gain index steps between levels (~0.5 dB each)");
+static int	bwn_btshare_gpio = 1;
+SYSCTL_INT(_hw_bwn, OID_AUTO, btshare_gpio, CTLFLAG_RDTUN, &bwn_btshare_gpio, 0,
+    "boards with BT_SHARE_ANT0: let the ucode drive GPIO 7 (WLAN side of "
+    "the antenna 0 BT/WLAN switch; without it core 0 loses ~16 dB on 2.4 GHz)");
 static int	bwn_pwc1start = 3;
 SYSCTL_INT(_hw_bwn, OID_AUTO, pwc1start, CTLFLAG_RWTUN, &bwn_pwc1start, 0,
     "TX power search: initial extra core-1 level (0-3, x pwstep); "
@@ -4125,6 +4134,20 @@ bwn_gpio_init(struct bwn_mac *mac)
 	BWN_WRITE_2(mac, BWN_GPIO_MASK,
 	    BWN_READ_2(mac, BWN_GPIO_MASK) | pins);
 
+	/*
+	 * Antenna 0 is shared with Bluetooth through a switch on GPIO 7.  The
+	 * ucode sets GPIO 7 in psm_gpio_out, but the pin was never enabled as
+	 * an output: the switch stayed on the BT side and core 0 received
+	 * ~16 dB weaker on 2.4 GHz (no RX diversity, 64-QAM unusable).
+	 * Measured on a MacBook Air BCM43224 (Apple board 0xe9).
+	 */
+	if (bwn_btshare_gpio &&
+	    (sc->sc_board_info.board_flags2 & BHND_BFL2_BT_SHARE_ANT0)) {
+		BWN_WRITE_2(mac, BWN_GPIO_MASK,
+		    BWN_READ_2(mac, BWN_GPIO_MASK) | 0x0080);
+		pins |= 0x0080;
+	}
+
 	if (sc->sc_board_info.board_flags & BHND_BFL_PACTRL) {
 		/* MAC core is responsible for toggling PAREF via gpio9 */
 		BWN_WRITE_2(mac, BWN_GPIO_MASK,
@@ -6682,12 +6705,21 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 		default: feridx = 28; break;
 		}
 	}
+	if (bwn_rxfer_me) {
+		struct ieee80211vap *fvap = TAILQ_FIRST(&sc->sc_ic.ic_vaps);
+
+		if (fvap == NULL ||
+		    !IEEE80211_ADDR_EQ(wh->i_addr1, fvap->iv_myaddr))
+			feridx = -1;
+	}
 	if (badfcs) {
-		stats->rx_fer_bad[feridx]++;
+		if (feridx >= 0)
+			stats->rx_fer_bad[feridx]++;
 		m_freem(m);
 		return;
 	}
-	stats->rx_fer_ok[feridx]++;
+	if (feridx >= 0)
+		stats->rx_fer_ok[feridx]++;
 	sc->sc_rx_rate = bwn_led_rate(isht ? (rate | IEEE80211_RATE_MCS) :
 	    bwn_hwrate2ieeerate(rate));
 
@@ -8866,6 +8898,14 @@ bwn_sysctl_node(struct bwn_softc *sc)
 	    bwn_sysctl_rxfer, "A", "per-rate RX good/bad-FCS frame counts");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpio", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    bwn_sysctl_gpio, "A", "ChipCommon GPIO pins (dir=value), MAC GPIO regs");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpio_oe", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    bwn_sysctl_gpio_oe, "I", "debug: PSM GPIO output enable (0x49e)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "rc", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    bwn_sysctl_rc, "A", "bwn rate control state (rate:prob permille)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
@@ -9369,6 +9409,77 @@ bwn_sysctl_txpi(SYSCTL_HANDLER_ARGS)
 	BWN_LOCK(sc);
 	error = bwn_nphy_set_txpi(sc->sc_curmac, pi, pi1, &u0, &u1);
 	BWN_UNLOCK(sc);
+	return (error);
+}
+
+/* Debug: read/write the PSM GPIO output enable (0x49e); not kept on re-init. */
+static int
+bwn_sysctl_gpio_oe(SYSCTL_HANDLER_ARGS)
+{
+	struct bwn_softc *sc = arg1;
+	struct bwn_mac *mac;
+	int error, val;
+
+	BWN_LOCK(sc);
+	mac = sc->sc_curmac;
+	if (mac == NULL || mac->mac_status < BWN_MAC_STATUS_INITED) {
+		BWN_UNLOCK(sc);
+		return (ENXIO);
+	}
+	val = BWN_READ_2(mac, BWN_GPIO_MASK);
+	BWN_UNLOCK(sc);
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error || req->newptr == NULL)
+		return (error);
+	if (val < 0 || val > 0xffff)
+		return (EINVAL);
+	BWN_LOCK(sc);
+	mac = sc->sc_curmac;
+	if (mac != NULL && mac->mac_status >= BWN_MAC_STATUS_INITED) {
+		device_printf(sc->sc_dev, "psm_gpio_oe 0x%04x -> 0x%04x\n",
+		    BWN_READ_2(mac, BWN_GPIO_MASK), val);
+		BWN_WRITE_2(mac, BWN_GPIO_MASK, val);
+	}
+	BWN_UNLOCK(sc);
+	return (0);
+}
+
+/* Debug: ChipCommon GPIO pins (flags:value) and the MAC's GPIO registers. */
+static int
+bwn_sysctl_gpio(SYSCTL_HANDLER_ARGS)
+{
+	struct bwn_softc *sc = arg1;
+	struct bwn_mac *mac;
+	struct sbuf sb;
+	uint32_t flags;
+	unsigned int val;
+	int error, maxpin = -1, pin;
+
+	sbuf_new_for_sysctl(&sb, NULL, 512, req);
+	if (sc->sc_gpio != NULL && GPIO_PIN_MAX(sc->sc_gpio, &maxpin) == 0) {
+		for (pin = 0; pin <= maxpin && pin < 32; pin++) {
+			flags = 0;
+			val = 0;
+			(void)GPIO_PIN_GETFLAGS(sc->sc_gpio, pin, &flags);
+			(void)GPIO_PIN_GET(sc->sc_gpio, pin, &val);
+			sbuf_printf(&sb, "%d:%s%s%s=%u ", pin,
+			    (flags & GPIO_PIN_OUTPUT) ? "o" : "i",
+			    (flags & GPIO_PIN_TRISTATE) ? "t" : "",
+			    (flags & (GPIO_PIN_PULLUP | GPIO_PIN_PULLDOWN)) ?
+			    "p" : "", val);
+		}
+	}
+	BWN_LOCK(sc);
+	mac = sc->sc_curmac;
+	if (mac != NULL && mac->mac_status >= BWN_MAC_STATUS_INITED)
+		sbuf_printf(&sb, "| psm_gpio_in=0x%04x out=0x%04x oe=0x%04x "
+		    "macctl_gpout=%u", BWN_READ_2(mac, 0x49a),
+		    BWN_READ_2(mac, BWN_GPIO_CONTROL),
+		    BWN_READ_2(mac, BWN_GPIO_MASK),
+		    (BWN_READ_4(mac, BWN_MACCTL) & BWN_MACCTL_GPOUT_MASK) >> 14);
+	BWN_UNLOCK(sc);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
 	return (error);
 }
 

@@ -214,9 +214,13 @@ on its own. Note that net80211 answers scan requests from its cache for
 - A few dozen PHY TX errors (TX FIFO underflows) per minute remain under
   load; they are harmless since (18). TX IQ/LO calibration does not produce
   usable results (see 14).
-- ~15–25 % of aggregates get no Block-ACK. Firmware 784
-  (broadcom-wl-6.30.163.46, cut with b43-fwcutter) works as a drop-in
-  replacement but made no measurable difference.
+- ~9 % of aggregates get no Block-ACK (15–25 % before the TX FIFO fixes in
+  18). Firmware 784 (broadcom-wl-6.30.163.46, cut with b43-fwcutter) works
+  as a drop-in replacement but made no measurable difference.
+- RX IQ calibration runs on 2.4 GHz / 20 MHz only; on 5 GHz the RX IQ
+  compensation stays 0. A port of brcmsmac's 5 GHz / 40 MHz variant was
+  tested (not included): it gives small, repeatable coefficients but no
+  measurable change in receive FER or download throughput.
 - Bluetooth with the antenna fix (17) has not been tested with a paired
   device yet.
 - No noise floor measurement on N-PHY (fixed value).

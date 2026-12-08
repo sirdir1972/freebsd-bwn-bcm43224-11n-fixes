@@ -627,8 +627,8 @@ struct bwn_stats {
 	int64_t				rx_pwr1_sum;
 	int64_t				rx_pwr2_sum;
 	uint64_t			rx_pwr_cnt;
-	uint64_t			rx_fer_ok[22];
-	uint64_t			rx_fer_bad[22];
+	uint64_t			rx_fer_ok[29];
+	uint64_t			rx_fer_bad[29];
 	uint64_t			rx_frames;
 	uint64_t			rx_drops;
 	uint64_t			rx_fcs;
@@ -1094,6 +1094,19 @@ struct bwn_rc {
 	int			last_update;
 };
 
+/* level = a * BWN_PW_NB + b: offset a*step on both cores, b*step more on core 1 */
+#define	BWN_PW_NA		3
+#define	BWN_PW_NB		4
+#define	BWN_PW_LEVELS		(BWN_PW_NA * BWN_PW_NB)
+struct bwn_pw {
+	int			cur, home, phase, cnt, dir, pending;
+	int			want0, want1;
+	u_int			switches;
+	int			tp[BWN_PW_LEVELS];
+	int			valid[BWN_PW_LEVELS];
+	int			prob[BWN_PW_LEVELS][BWN_RC_MAXRATES];
+};
+
 struct bwn_softc {
 	device_t			sc_dev;
 	struct bhnd_board_info		sc_board_info;
@@ -1139,6 +1152,8 @@ struct bwn_softc {
 	int				sc_rx_rate;
 	int				sc_tx_rate;
 	struct bwn_rc			sc_rc;
+	struct bwn_pw			sc_pw;
+	struct task			sc_pw_task;
 	uint8_t				sc_rc_curidx;
 	/* TX A-MPDU state for the frame being built (bwn_set_txhdr) */
 	uint8_t				sc_ampdu_pos;

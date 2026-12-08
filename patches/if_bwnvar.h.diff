@@ -81,8 +81,8 @@
 +	int64_t				rx_pwr1_sum;
 +	int64_t				rx_pwr2_sum;
 +	uint64_t			rx_pwr_cnt;
-+	uint64_t			rx_fer_ok[22];
-+	uint64_t			rx_fer_bad[22];
++	uint64_t			rx_fer_ok[29];
++	uint64_t			rx_fer_bad[29];
 +	uint64_t			rx_frames;
 +	uint64_t			rx_drops;
 +	uint64_t			rx_fcs;
@@ -137,10 +137,12 @@
  	struct task			mac_intrtask;
  	struct task			mac_hwreset;
  	struct task			mac_txpower;
-@@ -1012,6 +1080,20 @@
+@@ -1010,6 +1078,33 @@
+ 	 * DMA is unsupported on this device; PIO should be used instead.
+ 	 */
  	BWN_QUIRK_NODMA			= (1<<1),
- };
- 
++};
++
 +#define	BWN_RC_MAXRATES		16
 +#define	BWN_RC_NONE		0xff
 +struct bwn_rc {
@@ -155,14 +157,27 @@
 +	int			last_update;
 +};
 +
++/* level = a * BWN_PW_NB + b: offset a*step on both cores, b*step more on core 1 */
++#define	BWN_PW_NA		3
++#define	BWN_PW_NB		4
++#define	BWN_PW_LEVELS		(BWN_PW_NA * BWN_PW_NB)
++struct bwn_pw {
++	int			cur, home, phase, cnt, dir, pending;
++	int			want0, want1;
++	u_int			switches;
++	int			tp[BWN_PW_LEVELS];
++	int			valid[BWN_PW_LEVELS];
++	int			prob[BWN_PW_LEVELS][BWN_RC_MAXRATES];
+ };
+ 
  struct bwn_softc {
- 	device_t			sc_dev;
- 	struct bhnd_board_info		sc_board_info;
-@@ -1056,6 +1138,22 @@
+@@ -1056,6 +1151,24 @@
  
  	int				sc_rx_rate;
  	int				sc_tx_rate;
 +	struct bwn_rc			sc_rc;
++	struct bwn_pw			sc_pw;
++	struct task			sc_pw_task;
 +	uint8_t				sc_rc_curidx;
 +	/* TX A-MPDU state for the frame being built (bwn_set_txhdr) */
 +	uint8_t				sc_ampdu_pos;
@@ -181,7 +196,7 @@
  
  	int				sc_led_blinking;
  	int				sc_led_ticks;
-@@ -1105,6 +1203,8 @@
+@@ -1105,6 +1218,8 @@
  {
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
  
@@ -190,7 +205,7 @@
  	return !! (IEEE80211_IS_CHAN_HT40(ic->ic_curchan));
  }
  
-@@ -1113,7 +1213,11 @@
+@@ -1113,7 +1228,11 @@
  {
  
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
@@ -203,7 +218,7 @@
  	return ic->ic_curchan->ic_freq;
  }
  
-@@ -1121,7 +1225,10 @@
+@@ -1121,7 +1240,10 @@
  bwn_get_chan_centre_freq(struct bwn_mac *mac, struct ieee80211_channel *chan)
  {
  

@@ -3931,6 +3931,10 @@ static int bwn_nphy_centre_chan(struct bwn_mac *mac, struct ieee80211_channel *c
 }
 
 static int bwn_nphy_txpi_force = -1;
+static int bwn_nphy_txpi_user = -1;	/* dev.bwn.0.txpi, runtime override */
+static int bwn_nphy_txpi_user1 = -1;	/* core 1 ("N/M") */
+static int bwn_nphy_txpi_offset[2];	/* TX power search (if_bwn.c) */
+static int bwn_nphy_txpi_used[2] = { -1, -1 };
 /* hw.bwn.nphy_txcal_fixes: brcmsmac-correct TX IQ/LO cal (busy wait, 96->80,
  * radio restore). Default 0: the cal still measures noise on this card. */
 static int bwn_nphy_txcal_fixes(void)
@@ -4008,8 +4012,16 @@ do {									\
 		TUNABLE_INT_FETCH("hw.bwn.nphy_txpi", &ov);
 		if (ov >= 0 && ov <= 127)
 			txpi[0] = txpi[1] = ov;
+		for (i = 0; i < 2; i++)
+			txpi[i] = MIN(127, txpi[i] + bwn_nphy_txpi_offset[i]);
+		if (bwn_nphy_txpi_user >= 0 && bwn_nphy_txpi_user <= 127)
+			txpi[0] = bwn_nphy_txpi_user;
+		if (bwn_nphy_txpi_user1 >= 0 && bwn_nphy_txpi_user1 <= 127)
+			txpi[1] = bwn_nphy_txpi_user1;
 		if (bwn_nphy_txpi_force >= 0 && bwn_nphy_txpi_force <= 127)
 			txpi[0] = txpi[1] = bwn_nphy_txpi_force;
+		bwn_nphy_txpi_used[0] = txpi[0];
+		bwn_nphy_txpi_used[1] = txpi[1];
 	}
 
 	/*
@@ -7518,5 +7530,59 @@ bwn_nphy_perical(struct bwn_mac *mac, int rxtype, int *rxerr)
 	bwn_nphy_tx_pwr_ctrl_coef_setup(mac);
 	if (tpc)
 		bwn_nphy_tx_power_ctrl(mac, true);
+	return (error);
+}
+
+/*
+ * Runtime TX gain index override for the fixed-power (TPC off) case:
+ * pi = -1 restores the SPROM value.  Returns the indices in use.
+ */
+int bwn_nphy_set_txpi(struct bwn_mac *, int, int, int *, int *);
+
+int
+bwn_nphy_set_txpi(struct bwn_mac *mac, int pi, int pi1, int *used0,
+    int *used1)
+{
+	struct bwn_phy_n *nphy = mac->mac_phy.phy_n;
+	int error = 0;
+
+	if (pi != -2) {
+		if (pi < -1 || pi > 127 || pi1 < -1 || pi1 > 127)
+			return (EINVAL);
+		bwn_nphy_txpi_user = pi;
+		bwn_nphy_txpi_user1 = pi1;
+		if (mac->mac_phy.rev >= 3 && nphy != NULL && !nphy->txpwrctrl &&
+		    mac->mac_status >= BWN_MAC_STATUS_INITED) {
+			bwn_mac_suspend(mac);
+			error = bwn_nphy_tx_power_fix(mac);
+			bwn_mac_enable(mac);
+		}
+	}
+	*used0 = bwn_nphy_txpi_used[0];
+	*used1 = bwn_nphy_txpi_used[1];
+	return (error);
+}
+
+int bwn_nphy_set_txpi_offset(struct bwn_mac *, int, int);
+
+/* Lower the TX power of core 0/1 by off0/off1 gain index steps (~0.5 dB). */
+int
+bwn_nphy_set_txpi_offset(struct bwn_mac *mac, int off0, int off1)
+{
+	struct bwn_phy_n *nphy = mac->mac_phy.phy_n;
+	int error = 0;
+
+	if (off0 < 0 || off0 > 64 || off1 < 0 || off1 > 64)
+		return (EINVAL);
+	if (off0 == bwn_nphy_txpi_offset[0] && off1 == bwn_nphy_txpi_offset[1])
+		return (0);
+	bwn_nphy_txpi_offset[0] = off0;
+	bwn_nphy_txpi_offset[1] = off1;
+	if (mac->mac_phy.rev >= 3 && nphy != NULL && !nphy->txpwrctrl &&
+	    mac->mac_status >= BWN_MAC_STATUS_INITED) {
+		bwn_mac_suspend(mac);
+		error = bwn_nphy_tx_power_fix(mac);
+		bwn_mac_enable(mac);
+	}
 	return (error);
 }

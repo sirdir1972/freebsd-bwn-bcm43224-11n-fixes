@@ -179,5 +179,7 @@ extern	void bwn_nphy_op_switch_analog(struct bwn_mac *mac, bool on);
 extern	int bwn_nphy_op_switch_channel(struct bwn_mac *mac, unsigned int new_channel);
 extern	unsigned int bwn_nphy_op_get_default_chan(struct bwn_mac *mac);
 extern	int bwn_nphy_perical(struct bwn_mac *mac, int rxtype, int *rxerr);
+extern	int bwn_nphy_set_txpi(struct bwn_mac *mac, int pi, int pi1, int *used0,
+	    int *used1);
 
 #endif	/* __IF_BWN_PHY_N_CORE_H__ */

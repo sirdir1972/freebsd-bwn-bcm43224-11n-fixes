@@ -22,7 +22,7 @@ TCP throughput, iperf3, one stream, same laptop and AP:
 | 5 GHz (ch 40, HT40, 2x2) upload | ~2 Mbit/s | **54–68 Mbit/s** |
 | 5 GHz (ch 40, HT20) download / upload | – | 29 / 38 Mbit/s |
 | 2.4 GHz (ch 11, HT20) download / upload | 2–3 / ~3 Mbit/s | 14–19 / 10–14 Mbit/s |
-| 5 GHz (ch 128, HT40, second AP) download / upload | – | **62–90 / 71–84 Mbit/s** |
+| 5 GHz (ch 128, HT40, second AP) download / upload | – | **62–90 / 71–84 Mbit/s**; upload **88–94** with the TX power search (16) |
 
 The 5 GHz channel in these tests was busy with other clients. On a
 quiet channel the numbers should be higher.
@@ -114,6 +114,24 @@ used as the reference.
     reset with the new PHY clock, PHY init, microcode/DMA/keys untouched
     (`hw.bwn.fastbw`, default on; counters `hw.bwn.fastbw_cnt`/`fullbw_cnt`).
     Channel switching time of a scan 680 → 355 ms.
+16. **TX power too high for 64-QAM; core 1 much worse than core 0.**
+    With hardware TX power control off (it does not work, see limitations),
+    N-PHY rev 3–6 transmits at a hard-coded gain index of 40 on both cores
+    (as b43 does; not from the SPROM). That drives the PA into compression:
+    close to the AP every 64-QAM rate (MCS5–7, MCS13–15) failed. A per-core
+    sweep (`dev.bwn.0.txpi=N/M`, fixed MCS via `hw.bwn.rc_fix`) showed the
+    problem is mostly **core 1**: its best index is ~25 steps higher (very
+    roughly 10 dB less power) than core 0's. At 40/40 MCS7 gets 0–2 % of
+    the MPDUs through and MCS13 0 %; at 40/70 MCS7 gets 92–94 % and MCS13
+    ~80 %. Core 1's antenna receives 4 dB *stronger* than core 0's, so this
+    is not path loss.
+    Fix: a TX power search in the rate control (`hw.bwn.pwsearch`, default
+    on). It works on a 3×4 grid of offsets: 0/10/20 steps on both cores, plus
+    0–30 steps extra on core 1. It keeps rate statistics per level and probes
+    neighbouring levels while traffic flows. On 5 GHz it starts at core 1 +30
+    (`hw.bwn.pwc1start`), because MCS12 already succeeds at ~98 % on every
+    level and so the throughput metric hardly separates them. Upload on
+    ch 128: ~76 → 88–94 Mbit/s.
 
 ## Roaming between access points (wpa_supplicant)
 
@@ -155,7 +173,13 @@ on its own. Note that net80211 answers scan requests from its cache for
 
 ## Known limitations
 
-- MCS13–15 almost never succeed; rate control settles on MCS12.
+- MCS13–15: with the per-core power fix MCS13 reaches ~80 %, which is still
+  slower than MCS12 at ~98 %. MCS14 stays at ~10 % and MCS15 at 0 %, at any
+  power and with or without short GI. The AP's own rate control also stops at
+  MCS12 in the other direction (MCS12: 8880 frames received, MCS13: 22). So
+  most likely this is the 2x2 channel at the test spot, not a header bug: the
+  HT-SIG, L-SIG length and phyctl values were checked against brcmsmac.
+  With short GI, MCS14/15 also cause PHY TX errors.
 - PHY TX errors rise at high MCS; occasionally a "HW reset: PHY TX errors".
   TX IQ/LO calibration does not produce usable results (see 14).
 - Occasional "HW reset: PHY TX errors" under heavy load, sometimes followed
@@ -165,6 +189,9 @@ on its own. Note that net80211 answers scan requests from its cache for
   replacement but made no measurable difference.
 - 2.4 GHz RX frame error rate jumps at MCS4+.
 - No noise floor measurement on N-PHY (fixed value).
+- Hardware TX power control (`hw.bwn.nphy_txpwrctrl=1`) is broken: with it
+  on, no rate gets through. The per-rate power offsets are never filled in
+  (in b43 either).
 - Many tunables and debug sysctls left in from the analysis; needs cleanup
   before upstreaming.
 
@@ -236,11 +263,16 @@ ifconfig wlan0 media autoselect mode auto
 | `nphy_txcal_fixes` | 0 | TX IQ/LO calibration fixes (experimental) |
 | `percal` / `percal_int` | 0 / 300 | periodic N-PHY recalibration (experimental) |
 | `fastbw` | 1 | 20/40 MHz switch by PHY reset + PHY init (also a sysctl) |
+| `pwsearch` / `pwstep` | 1 / 10 | TX power search (16); gain index steps per level (~0.5 dB each) |
+| `pwc1start` | 3 | 5 GHz start level of the extra core-1 offset (× `pwstep`) |
+| `rc_fix` | −1 | fixed MCS for tests (−1 = rate control) |
 
 Debug sysctls: `dev.bwn.0.ifs` (IFS/slot), `dev.bwn.0.macstat` (raw ucode
 MAC statistics, same layout as brcmsmac `struct macstat`), `dev.bwn.0.txfifo`,
 `dev.bwn.0.rc`, `dev.bwn.0.tx_ampdu_*`, `dev.bwn.0.txring`,
-`dev.bwn.0.phy_txerr`, `dev.bwn.0.tx_ht40`.
+`dev.bwn.0.phy_txerr`, `dev.bwn.0.tx_ht40`, `dev.bwn.0.rx_fer` (RX frames per
+rate, MCS0–15), `dev.bwn.0.txpi` (TX gain index per core; write `N` or
+`N/M`, `-1` = default).
 `tools/w80211stats.c` dumps the net80211 statistics.
 
 ## License

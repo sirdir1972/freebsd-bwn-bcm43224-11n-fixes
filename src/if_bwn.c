@@ -123,6 +123,9 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, rc, CTLFLAG_RWTUN, &bwn_rc_enable, 0,
 static uint8_t	bwn_rc_select(struct bwn_softc *, struct ieee80211_node *, uint8_t *);
 static void	bwn_rc_tx_complete(struct bwn_softc *, struct ieee80211_node *, uint8_t, const struct bwn_txstatus *);
 static int	bwn_sysctl_rc(SYSCTL_HANDLER_ARGS);
+static int	bwn_sysctl_txpi(SYSCTL_HANDLER_ARGS);
+static void	bwn_pw_apply_task(void *, int);
+static void	bwn_pw_reset(struct bwn_softc *);
 static int	bwn_slotfix = 1;
 SYSCTL_INT(_hw_bwn, OID_AUTO, slotfix, CTLFLAG_RDTUN, &bwn_slotfix, 0,
     "program IFS slot time for N-PHY (9us on 5GHz), like brcmsmac");
@@ -158,6 +161,8 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, percal_rxtype, CTLFLAG_RWTUN, &bwn_percal_rxtype, 
     "RX IQ cal type for periodic calibration");
 #ifdef BWN_GPL_PHY
 int	bwn_nphy_perical(struct bwn_mac *, int, int *);
+int	bwn_nphy_set_txpi(struct bwn_mac *, int, int, int *, int *);
+int	bwn_nphy_set_txpi_offset(struct bwn_mac *, int, int);
 #endif
 static void	bwn_percal_run(struct bwn_mac *, const char *);
 static void	bwn_percal_check(struct bwn_mac *, int);
@@ -168,6 +173,20 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, rssi2x, CTLFLAG_RWTUN, &bwn_rssi2x, 0,
 static int bwn_txcdd = 0;
 SYSCTL_INT(_hw_bwn, OID_AUTO, txcdd, CTLFLAG_RWTUN, &bwn_txcdd, 0,
     "single-stream MCS: 0=SISO 1=CDD (both cores, brcmsmac 5 GHz default)");
+static int	bwn_pwsearch = 1;
+SYSCTL_INT(_hw_bwn, OID_AUTO, pwsearch, CTLFLAG_RWTUN, &bwn_pwsearch, 0,
+    "N-PHY TX power search: pick the TX power level with the best rate "
+    "control throughput (64-QAM needs less power than the SPROM index)");
+static int	bwn_pwstep = 10;
+SYSCTL_INT(_hw_bwn, OID_AUTO, pwstep, CTLFLAG_RWTUN, &bwn_pwstep, 0,
+    "TX power search: gain index steps between levels (~0.5 dB each)");
+static int	bwn_pwc1start = 3;
+SYSCTL_INT(_hw_bwn, OID_AUTO, pwc1start, CTLFLAG_RWTUN, &bwn_pwc1start, 0,
+    "TX power search: initial extra core-1 level (0-3, x pwstep); "
+    "core 1's PA compresses earlier (64-QAM fails at the default index)");
+static int	bwn_rc_fix = -1;
+SYSCTL_INT(_hw_bwn, OID_AUTO, rc_fix, CTLFLAG_RWTUN, &bwn_rc_fix, 0,
+    "bwn rate control: fixed MCS index for testing (-1 = adaptive)");
 static int	bwn_fastbw = 1;
 SYSCTL_INT(_hw_bwn, OID_AUTO, fastbw, CTLFLAG_RWTUN, &bwn_fastbw, 0,
     "N-PHY 20/40 MHz switch by PHY reset + PHY init only (no core re-init)");
@@ -947,6 +966,7 @@ bwn_attach_post(struct bwn_softc *sc)
 
 	ic->ic_flags_ext |= IEEE80211_FEXT_SWBMISS;	/* s/w bmiss */
 	TASK_INIT(&sc->sc_bar_task, 0, bwn_bar_task, sc);
+	TASK_INIT(&sc->sc_pw_task, 0, bwn_pw_apply_task, sc);
 
 	/* Determine the NVRAM variable containing our MAC address */
 	core_unit = bhnd_get_core_unit(sc->sc_dev);
@@ -1038,6 +1058,7 @@ bwn_detach(device_t dev)
 		ieee80211_draintask(ic, &mac->mac_hwreset);
 		ieee80211_draintask(ic, &mac->mac_txpower);
 		taskqueue_drain(taskqueue_thread, &sc->sc_bar_task);
+		taskqueue_drain(taskqueue_thread, &sc->sc_pw_task);
 		BWN_LOCK(sc);
 		while (sc->sc_nbar > 0) {
 			sc->sc_nbar--;
@@ -6647,9 +6668,9 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 			goto drop;
 	}
 	if (isht)
-		feridx = 12 + ((rate & 0x7f) < 8 ? (rate & 0x7f) : 8);
+		feridx = 12 + ((rate & 0x7f) < 16 ? (rate & 0x7f) : 16);
 	else if (rate == -1)
-		feridx = 21;
+		feridx = 28;
 	else {
 		switch (bwn_hwrate2ieeerate(rate)) {
 		case 2: feridx = 0; break;   case 4: feridx = 1; break;
@@ -6658,7 +6679,7 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 		case 24: feridx = 6; break;  case 36: feridx = 7; break;
 		case 48: feridx = 8; break;  case 72: feridx = 9; break;
 		case 96: feridx = 10; break; case 108: feridx = 11; break;
-		default: feridx = 21; break;
+		default: feridx = 28; break;
 		}
 	}
 	if (badfcs) {
@@ -8849,6 +8870,11 @@ bwn_sysctl_node(struct bwn_softc *sc)
 	    bwn_sysctl_rc, "A", "bwn rate control state (rate:prob permille)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "txpi", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    bwn_sysctl_txpi, "A",
+	    "N-PHY TX gain index core0/core1 (write: 0-127, -1 = SPROM)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "ifs", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    bwn_sysctl_ifs, "A", "IFS slot register / shm slot / QoS BE params");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
@@ -8979,10 +9005,11 @@ MODULE_VERSION(bwn, 1);
 static int
 bwn_sysctl_rxfer(SYSCTL_HANDLER_ARGS)
 {
-	static const char *names[22] = { "1M", "2M", "5.5M", "11M",
+	static const char *names[29] = { "1M", "2M", "5.5M", "11M",
 	    "6M", "9M", "12M", "18M", "24M", "36M", "48M", "54M",
 	    "MCS0", "MCS1", "MCS2", "MCS3", "MCS4", "MCS5", "MCS6",
-	    "MCS7", "MCS8+", "bad" };
+	    "MCS7", "MCS8", "MCS9", "MCS10", "MCS11", "MCS12", "MCS13",
+	    "MCS14", "MCS15", "bad" };
 	struct bwn_softc *sc = arg1;
 	struct bwn_mac *mac = sc->sc_curmac;
 	struct sbuf sb;
@@ -8991,7 +9018,7 @@ bwn_sysctl_rxfer(SYSCTL_HANDLER_ARGS)
 	if (mac == NULL)
 		return (ENXIO);
 	sbuf_new_for_sysctl(&sb, NULL, 512, req);
-	for (i = 0; i < 22; i++) {
+	for (i = 0; i < 29; i++) {
 		if (mac->mac_stats.rx_fer_ok[i] == 0 && mac->mac_stats.rx_fer_bad[i] == 0)
 			continue;
 		sbuf_printf(&sb, "%s:%ju/%ju ", names[i],
@@ -9051,6 +9078,7 @@ bwn_rc_reset(struct bwn_softc *sc, struct ieee80211_node *ni)
 
 	memset(rc, 0, sizeof(*rc));
 	rc->ni = ni;
+	bwn_pw_reset(sc);
 	if ((ni->ni_flags & IEEE80211_NODE_HT) && ni->ni_htrates.rs_nrates > 0) {
 		hrs = &ni->ni_htrates;
 		rc->ht = 1;
@@ -9085,12 +9113,13 @@ bwn_rc_reset(struct bwn_softc *sc, struct ieee80211_node *ni)
 	rc->last_update = ticks;
 }
 
-static void
+static int
 bwn_rc_update_stats(struct bwn_rc *rc)
 {
-	int i, best = 0, besttp = -1, tp;
+	int i, best = 0, besttp = -1, tp, natt = 0;
 
 	for (i = 0; i < rc->nrates; i++) {
+		natt += rc->att[i];
 		if (rc->att[i] > 0) {
 			int p = (int)((uint64_t)rc->succ[i] * 1000 / rc->att[i]);
 			rc->prob[i] = (rc->prob[i] < 0) ? p :
@@ -9111,6 +9140,128 @@ bwn_rc_update_stats(struct bwn_rc *rc)
 	}
 	rc->best = best;
 	rc->besttp = besttp;
+	return (natt);
+}
+
+/*
+ * TX power search.  Without working hardware TX power control the fixed
+ * SPROM gain index drives the PA into compression: 64-QAM (MCS5-7,
+ * MCS13-15) fails close to the AP, while far away the full power is
+ * needed.  Keep per power level rate statistics, stay on the best level
+ * and now and then probe a neighbouring one while traffic flows.
+ * Core 1 gets its own extra offset (second search axis): on the
+ * BCM43224 tested its PA compresses ~10 dB earlier than core 0's.
+ */
+#define	BWN_PW_DWELL	30	/* active 100 ms intervals on the home level */
+#define	BWN_PW_PROBE	15	/* active intervals on a probed level */
+
+static void
+bwn_pw_apply_task(void *arg, int npending)
+{
+	struct bwn_softc *sc = arg;
+	struct bwn_mac *mac;
+
+	BWN_LOCK(sc);
+	mac = sc->sc_curmac;
+	if (mac != NULL && mac->mac_phy.type == BWN_PHYTYPE_N)
+		(void)bwn_nphy_set_txpi_offset(mac, sc->sc_pw.want0,
+		    sc->sc_pw.want1);
+	sc->sc_pw.pending = 0;
+	BWN_UNLOCK(sc);
+}
+
+static void
+bwn_pw_set_level(struct bwn_softc *sc, int l)
+{
+	struct bwn_pw *pw = &sc->sc_pw;
+	struct bwn_rc *rc = &sc->sc_rc;
+
+	memcpy(pw->prob[pw->cur], rc->prob, sizeof(rc->prob));
+	pw->valid[pw->cur] = 1;
+	if (pw->valid[l])
+		memcpy(rc->prob, pw->prob[l], sizeof(rc->prob));
+	memset(rc->att, 0, sizeof(rc->att));
+	memset(rc->succ, 0, sizeof(rc->succ));
+	pw->cur = l;
+	pw->cnt = 0;
+	pw->want0 = (l / BWN_PW_NB) * bwn_pwstep;
+	pw->want1 = (l / BWN_PW_NB + l % BWN_PW_NB) * bwn_pwstep;
+	pw->switches++;
+	if (!pw->pending) {
+		pw->pending = 1;
+		taskqueue_enqueue(taskqueue_thread, &sc->sc_pw_task);
+	}
+}
+
+static void
+bwn_pw_reset(struct bwn_softc *sc)
+{
+	struct bwn_pw *pw = &sc->sc_pw;
+	int w0 = pw->want0, w1 = pw->want1;
+
+	pw->cur = pw->home = pw->phase = pw->cnt = 0;
+	pw->dir = 0;
+	memset(pw->valid, 0, sizeof(pw->valid));
+	memset(pw->tp, 0, sizeof(pw->tp));
+	pw->want0 = pw->want1 = 0;
+	/* Measured on 5 GHz only; 2.4 GHz starts symmetric. */
+	if (bwn_pwsearch && bwn_rc_fix < 0 && bwn_pwc1start > 0 &&
+	    sc->sc_ic.ic_curchan != NULL &&
+	    IEEE80211_IS_CHAN_5GHZ(sc->sc_ic.ic_curchan)) {
+		pw->cur = pw->home = MIN(bwn_pwc1start, BWN_PW_NB - 1);
+		pw->want1 = pw->home * bwn_pwstep;
+	}
+	if ((w0 != pw->want0 || w1 != pw->want1) && !pw->pending) {
+		pw->pending = 1;
+		taskqueue_enqueue(taskqueue_thread, &sc->sc_pw_task);
+	}
+}
+
+static void
+bwn_pw_update(struct bwn_softc *sc, int natt)
+{
+	struct bwn_pw *pw = &sc->sc_pw;
+	struct bwn_rc *rc = &sc->sc_rc;
+	int cand, tph, a, b, i, d = 0;
+
+	if (!bwn_pwsearch || bwn_rc_fix >= 0 || !rc->ht ||
+	    sc->sc_curmac == NULL ||
+	    sc->sc_curmac->mac_phy.type != BWN_PHYTYPE_N) {
+		if (pw->cur != 0 && !pw->pending)
+			bwn_pw_reset(sc);
+		return;
+	}
+	if (pw->pending || natt < 5)	/* idle: don't advance */
+		return;
+	pw->cnt++;
+	if (pw->phase == 0) {
+		if (pw->cnt < BWN_PW_DWELL)
+			return;
+		pw->tp[pw->home] = rc->besttp;
+		/* Probe the neighbours in turn: +a, -a, +b, -b. */
+		cand = -1;
+		for (i = 0; i < 4 && cand < 0; i++) {
+			d = (pw->dir + i) & 3;
+			a = pw->home / BWN_PW_NB + (d == 0) - (d == 1);
+			b = pw->home % BWN_PW_NB + (d == 2) - (d == 3);
+			if (a >= 0 && a < BWN_PW_NA && b >= 0 && b < BWN_PW_NB)
+				cand = a * BWN_PW_NB + b;
+		}
+		pw->dir = (d + 1) & 3;
+		pw->phase = 1;
+		bwn_pw_set_level(sc, cand);
+	} else {
+		if (pw->cnt < BWN_PW_PROBE)
+			return;
+		pw->tp[pw->cur] = rc->besttp;
+		tph = pw->tp[pw->home];
+		pw->phase = 0;
+		if (rc->besttp > tph + tph / 20) {
+			pw->home = pw->cur;	/* adopt the probed level */
+			pw->cnt = 0;
+		} else
+			bwn_pw_set_level(sc, pw->home);
+	}
 }
 
 static uint8_t
@@ -9130,11 +9281,23 @@ bwn_rc_select(struct bwn_softc *sc, struct ieee80211_node *ni, uint8_t *idxp)
 		return (ni->ni_rates.rs_rates[0] & IEEE80211_RATE_VAL);
 	}
 	if ((ticks - rc->last_update) >= hz / 10) {
-		bwn_rc_update_stats(rc);
+		int natt = bwn_rc_update_stats(rc);
+
 		rc->last_update = ticks;
+		bwn_pw_update(sc, natt);
 	}
 
 	idx = rc->best;
+	if (bwn_rc_fix >= 0 && rc->ht) {
+		for (i = 0; i < rc->nrates; i++)
+			if (rc->rate[i] == (IEEE80211_RATE_MCS | bwn_rc_fix))
+				break;
+		if (i < rc->nrates) {
+			*idxp = (uint8_t)i;
+			ieee80211_node_set_txrate_dot11rate(ni, rc->rate[i]);
+			return (rc->rate[i]);
+		}
+	}
 	/* every 10th frame: probe a rate that could beat the current best */
 	if (++rc->sample_cnt >= 10) {
 		rc->sample_cnt = 0;
@@ -9180,6 +9343,36 @@ bwn_rc_tx_complete(struct bwn_softc *sc, struct ieee80211_node *ni,
 }
 
 static int
+bwn_sysctl_txpi(SYSCTL_HANDLER_ARGS)
+{
+	struct bwn_softc *sc = arg1;
+	struct bwn_mac *mac;
+	char buf[16];
+	int error, pi, pi1, u0 = -1, u1 = -1;
+	char *ep;
+
+	BWN_LOCK(sc);
+	mac = sc->sc_curmac;
+	if (mac == NULL || mac->mac_phy.type != BWN_PHYTYPE_N) {
+		BWN_UNLOCK(sc);
+		return (ENXIO);
+	}
+	(void)bwn_nphy_set_txpi(mac, -2, -2, &u0, &u1);
+	BWN_UNLOCK(sc);
+	snprintf(buf, sizeof(buf), "%d/%d", u0, u1);
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error || req->newptr == NULL)
+		return (error);
+	/* "N" sets both cores, "N/M" core 0 and core 1 */
+	pi = (int)strtol(buf, &ep, 10);
+	pi1 = (*ep == '/') ? (int)strtol(ep + 1, NULL, 10) : pi;
+	BWN_LOCK(sc);
+	error = bwn_nphy_set_txpi(sc->sc_curmac, pi, pi1, &u0, &u1);
+	BWN_UNLOCK(sc);
+	return (error);
+}
+
+static int
 bwn_sysctl_rc(SYSCTL_HANDLER_ARGS)
 {
 	struct bwn_softc *sc = arg1;
@@ -9189,7 +9382,14 @@ bwn_sysctl_rc(SYSCTL_HANDLER_ARGS)
 
 	sbuf_new_for_sysctl(&sb, NULL, 512, req);
 	BWN_LOCK(sc);
-	sbuf_printf(&sb, "%s best=", bwn_rc_enable ? "on" : "off");
+	sbuf_printf(&sb, "%s pw=+%d/+%d home=%d/%d sw=%u tp=",
+	    bwn_rc_enable ? "on" : "off", sc->sc_pw.want0, sc->sc_pw.want1,
+	    sc->sc_pw.home / BWN_PW_NB, sc->sc_pw.home % BWN_PW_NB,
+	    sc->sc_pw.switches);
+	for (i = 0; i < BWN_PW_LEVELS; i++)
+		sbuf_printf(&sb, "%d%c", sc->sc_pw.tp[i],
+		    (i % BWN_PW_NB) == BWN_PW_NB - 1 ? ';' : ',');
+	sbuf_printf(&sb, " best=");
 	for (i = 0; i < rc->nrates; i++) {
 		uint8_t r = rc->rate[i];
 		if (i == rc->best)

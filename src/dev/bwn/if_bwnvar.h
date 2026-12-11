@@ -1014,6 +1014,7 @@ struct bwn_mac {
 	/* written by the interrupt filter, consumed by bwn_intrtask */
 	volatile uint32_t		mac_reason_intr_pend;
 	volatile uint32_t		mac_reason_pend[6];
+	int				mac_fw_announced; /* firmware printed once */
 	uint32_t			mac_intr_mask;
 	int				mac_suspended;
 
@@ -1296,5 +1297,15 @@ bwn_get_chan_power(struct bwn_mac *mac, struct ieee80211_channel *c)
 	/* return in dbm */
 	return c->ic_maxpower / 2;
 }
+
+/*
+ * Diagnostic messages (board/SPROM/PLL/calibration details, printed on every
+ * PHY init): only with hw.bwn.verbose=1, so a normal boot stays quiet.
+ */
+extern int bwn_verbose;
+#define	BWN_VPRINTF(sc, ...) do {					\
+	if (bwn_verbose)						\
+		device_printf((sc)->sc_dev, __VA_ARGS__);		\
+} while (0)
 
 #endif	/* !_IF_BWNVAR_H */

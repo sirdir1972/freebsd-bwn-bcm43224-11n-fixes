@@ -306,6 +306,7 @@ ifconfig wlan0 media autoselect mode auto
 | `btshare_gpio` | 1 | drive GPIO 7 (antenna 0 BT/WLAN switch) on `BT_SHARE_ANT0` boards (17) |
 | `pwc1start` | 3 | 5 GHz start level of the extra core-1 offset (× `pwstep`) |
 | `rc_fix` | −1 | fixed MCS for tests (−1 = rate control) |
+| `verbose` | 0 | print diagnostics (board, SPROM, PLL, calibration, FIFO) on every PHY init; also a sysctl |
 
 Debug sysctls: `dev.bwn.0.ifs` (IFS/slot), `dev.bwn.0.macstat` (raw ucode
 MAC statistics, same layout as brcmsmac `struct macstat`), `dev.bwn.0.txfifo`,
@@ -313,9 +314,16 @@ MAC statistics, same layout as brcmsmac `struct macstat`), `dev.bwn.0.txfifo`,
 `dev.bwn.0.phy_txerr`, `dev.bwn.0.tx_ht40`, `dev.bwn.0.rx_fer` (RX frames per
 rate, MCS0–15), `dev.bwn.0.txpi` (TX gain index per core; write `N` or
 `N/M`, `-1` = default), `hw.bwn.rxfer_me` (count `rx_fer` only for frames
-addressed to us), `dev.bwn.0.gpio` / `dev.bwn.0.gpio_oe` (GPIO pins, PSM GPIO
+addressed to us), `dev.bwn.0.rxiq` (N-PHY RX IQ compensation, writable), `dev.bwn.0.gpio` / `dev.bwn.0.gpio_oe` (GPIO pins, PSM GPIO
 registers; `gpio_oe` is writable).
 `tools/w80211stats.c` dumps the net80211 statistics.
+
+## Upstream
+
+Submitted in two stages. Part 1, the pure bug fixes of the existing
+driver (9 small patches against main, no new features or tunables), is
+FreeBSD PR 301822. Part 2, the improvements above, will follow once part 1
+has been reviewed.
 
 ## License
 

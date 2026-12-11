@@ -110,9 +110,20 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, debug, CTLFLAG_RWTUN, &bwn_debug, 0,
     "Broadcom debugging printfs");
 #endif
 
+int	bwn_verbose = 0;
+SYSCTL_INT(_hw_bwn, OID_AUTO, verbose, CTLFLAG_RWTUN, &bwn_verbose, 0,
+    "print diagnostic messages (board, SPROM, PLL, calibration)");
 static int	bwn_bfp = 0;		/* use "Bad Frames Preemption" */
 SYSCTL_INT(_hw_bwn, OID_AUTO, bfp, CTLFLAG_RW, &bwn_bfp, 0,
     "uses Bad Frames Preemption");
+/* RX error messages: at most 5 per second (bad-FCS mode can flood). */
+static struct timeval bwn_rxlog_last;
+static int bwn_rxlog_pps;
+#define	BWN_RXLOG(sc, ...) do {						\
+	if (ppsratecheck(&bwn_rxlog_last, &bwn_rxlog_pps, 5))		\
+		device_printf((sc)->sc_dev, __VA_ARGS__);		\
+} while (0)
+
 static int	bwn_rxfer = 0;		/* pass bad-FCS frames to count per-rate FER */
 static int	bwn_rxfer_me = 0;	/* count only frames addressed to us */
 SYSCTL_INT(_hw_bwn, OID_AUTO, rxfer_me, CTLFLAG_RWTUN, &bwn_rxfer_me, 0,
@@ -121,6 +132,7 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, rxfer, CTLFLAG_RDTUN, &bwn_rxfer, 0,
     "count per-rate RX frame error rate (passes bad-FCS frames, then drops them)");
 static int	bwn_sysctl_rxfer(SYSCTL_HANDLER_ARGS);
 static int	bwn_sysctl_gpio(SYSCTL_HANDLER_ARGS);
+static int	bwn_sysctl_rxiq(SYSCTL_HANDLER_ARGS);
 static int	bwn_sysctl_gpio_oe(SYSCTL_HANDLER_ARGS);
 static int	bwn_rc_enable = 1;	/* driver throughput-based rate control */
 SYSCTL_INT(_hw_bwn, OID_AUTO, rc, CTLFLAG_RWTUN, &bwn_rc_enable, 0,
@@ -168,6 +180,7 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, percal_rxtype, CTLFLAG_RWTUN, &bwn_percal_rxtype, 
 int	bwn_nphy_perical(struct bwn_mac *, int, int *);
 int	bwn_nphy_set_txpi(struct bwn_mac *, int, int, int *, int *);
 int	bwn_nphy_set_txpi_offset(struct bwn_mac *, int, int);
+int	bwn_nphy_rxiq_access(struct bwn_mac *, int, int16_t *);
 #endif
 static void	bwn_percal_run(struct bwn_mac *, const char *);
 static void	bwn_percal_check(struct bwn_mac *, int);
@@ -758,7 +771,7 @@ bwn_attach(device_t dev)
 		device_printf(sc->sc_dev, "couldn't read board info\n");
 		return (error);
 	}
-	device_printf(sc->sc_dev,
+	BWN_VPRINTF(sc,
 	    "board diag: vendor=%#x type=%#x rev=%#x devid=%#x "
 	    "flags=%#x flags2=%#x sromrev=%u\n",
 	    (unsigned)sc->sc_board_info.board_vendor,
@@ -2169,7 +2182,7 @@ bwn_addchannels(struct ieee80211_channel chans[], int maxchans, int *nchans,
 			error = ieee80211_add_channel_ht40(chans, maxchans,
 			    nchans, ht40lo[i], ci->channels[j].maxTxPow,
 			    IEEE80211_CHAN_A);
-			if (error != 0 && error != ENOBUFS)
+			if (error != 0 && error != ENOBUFS && bwn_verbose)
 				printf("bwn: HT40 pair %u not added: %d\n",
 				    ht40lo[i], error);
 		}
@@ -3665,7 +3678,7 @@ bwn_dma_tx_drain(struct bwn_dma_ring *dr)
 		n++;
 	}
 	if (n > 0)
-		device_printf(mac->mac_sc->sc_dev,
+		BWN_VPRINTF(mac->mac_sc,
 		    "TX ring %d: dropped %d pending frames after reset\n",
 		    dr->dr_index, n);
 }
@@ -4580,7 +4593,9 @@ bwn_fw_gets(struct bwn_mac *mac, enum bwn_fwtype type)
 		return (EOPNOTSUPP);
 	}
 
-	device_printf(sc->sc_dev, "ucode fw: %s\n", filename);
+	/* printed on every core init: only once unless hw.bwn.verbose */
+	if (bwn_verbose || !mac->mac_fw_announced)
+		device_printf(sc->sc_dev, "ucode fw: %s\n", filename);
 	error = bwn_fw_get(mac, type, filename, &fw->ucode);
 	if (error) {
 		bwn_release_firmware(mac);
@@ -4908,12 +4923,16 @@ bwn_fw_loaducode(struct bwn_mac *mac)
 
 	time = bwn_shm_read_2(mac, BWN_SHARED, BWN_SHARED_UCODE_TIME);
 	if (mac->mac_fw.opensource == 0) {
-		device_printf(sc->sc_dev,
-		    "firmware version (rev %u patch %u date %#x time %#x)\n",
-		    mac->mac_fw.rev, mac->mac_fw.patch, date, time);
-		if (mac->mac_fw.no_pcmfile)
-			device_printf(sc->sc_dev,
-			    "no HW crypto acceleration due to pcm5\n");
+		/* printed on every core init: only once unless hw.bwn.verbose */
+		if (bwn_verbose || !mac->mac_fw_announced) {
+			device_printf(sc->sc_dev, "firmware version "
+			    "(rev %u patch %u date %#x time %#x)\n",
+			    mac->mac_fw.rev, mac->mac_fw.patch, date, time);
+			if (mac->mac_fw.no_pcmfile)
+				device_printf(sc->sc_dev,
+				    "no HW crypto acceleration due to pcm5\n");
+		}
+		mac->mac_fw_announced = 1;
 	} else {
 		mac->mac_fw.patch = time;
 		fwcaps = bwn_fwcaps_read(mac);
@@ -6247,7 +6266,7 @@ bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot)
 			if (tmp <= 0)
 				break;
 		}
-		device_printf(sc->sc_dev, "too small buffer "
+		BWN_RXLOG(sc, "too small buffer "
 		       "(len %u buffer %u dropped %d)\n",
 		       len, dr->dr_rx_bufsize, cnt);
 		m_freem(m);
@@ -6668,7 +6687,7 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 	}
 	if (phystat0 & (BWN_RX_PHYST0_PLCPHCF | BWN_RX_PHYST0_PLCPFV)) {
 		stats->rx_plcp++;
-		device_printf(sc->sc_dev, "TODO RX: RX_FLAG_FAILED_PLCP_CRC\n");
+		BWN_RXLOG(sc, "TODO RX: RX_FLAG_FAILED_PLCP_CRC\n");
 	}
 	if (macstat & BWN_RX_MAC_DECERR) {
 		stats->rx_decrypt++;
@@ -6677,14 +6696,14 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 
 	padding = (macstat & BWN_RX_MAC_PADDING) ? 2 : 0;
 	if (m->m_pkthdr.len < (sizeof(struct bwn_plcp6) + padding)) {
-		device_printf(sc->sc_dev, "frame too short (length=%d)\n",
+		BWN_RXLOG(sc, "frame too short (length=%d)\n",
 		    m->m_pkthdr.len);
 		goto drop;
 	}
 	plcp = (struct bwn_plcp6 *)(mp + padding);
 	m_adj(m, sizeof(struct bwn_plcp6) + padding);
 	if (m->m_pkthdr.len < IEEE80211_MIN_LEN) {
-		device_printf(sc->sc_dev, "frame too short (length=%d)\n",
+		BWN_RXLOG(sc, "frame too short (length=%d)\n",
 		    m->m_pkthdr.len);
 		goto drop;
 	}
@@ -6825,7 +6844,7 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 	return;
 drop:
 	stats->rx_drops++;
-	device_printf(sc->sc_dev, "%s: dropped\n", __func__);
+	BWN_RXLOG(sc, "%s: dropped\n", __func__);
 	m_freem(m);
 }
 
@@ -8931,6 +8950,10 @@ bwn_sysctl_node(struct bwn_softc *sc)
 	    bwn_sysctl_gpio_oe, "I", "debug: PSM GPIO output enable (0x49e)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "rxiq", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    bwn_sysctl_rxiq, "A", "debug: N-PHY RX IQ comp a0 b0 a1 b1");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "rc", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    bwn_sysctl_rc, "A", "bwn rate control state (rate:prob permille)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
@@ -9433,6 +9456,39 @@ bwn_sysctl_txpi(SYSCTL_HANDLER_ARGS)
 	pi1 = (*ep == '/') ? (int)strtol(ep + 1, NULL, 10) : pi;
 	BWN_LOCK(sc);
 	error = bwn_nphy_set_txpi(sc->sc_curmac, pi, pi1, &u0, &u1);
+	BWN_UNLOCK(sc);
+	return (error);
+}
+
+/* Debug: N-PHY RX IQ compensation "a0 b0 a1 b1" (signed); writable. */
+static int
+bwn_sysctl_rxiq(SYSCTL_HANDLER_ARGS)
+{
+	struct bwn_softc *sc = arg1;
+	char buf[64], *p, *ep;
+	int16_t v[4];
+	int error, i;
+
+	BWN_LOCK(sc);
+	error = (sc->sc_curmac == NULL) ? ENXIO :
+	    bwn_nphy_rxiq_access(sc->sc_curmac, 0, v);
+	BWN_UNLOCK(sc);
+	if (error)
+		return (error);
+	snprintf(buf, sizeof(buf), "%d %d %d %d", v[0], v[1], v[2], v[3]);
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error || req->newptr == NULL)
+		return (error);
+	for (i = 0, p = buf; i < 4; i++, p = ep) {
+		long x = strtol(p, &ep, 0);
+
+		if (ep == p || x < -32768 || x > 32767)
+			return (EINVAL);
+		v[i] = (int16_t)x;
+	}
+	BWN_LOCK(sc);
+	error = (sc->sc_curmac == NULL) ? ENXIO :
+	    bwn_nphy_rxiq_access(sc->sc_curmac, 1, v);
 	BWN_UNLOCK(sc);
 	return (error);
 }
@@ -10090,5 +10146,5 @@ bwn_txfifo_fixup(struct bwn_mac *mac)
 	bwn_shm_write_2(mac, BWN_SHARED, 0x98, (sz[1] << 8) | sz[0]);
 	bwn_shm_write_2(mac, BWN_SHARED, 0x9a, (sz[3] << 8) | sz[2]);
 	bwn_shm_write_2(mac, BWN_SHARED, 0x9c, (sz[5] << 8) | sz[4]);
-	device_printf(sc->sc_dev, "TX FIFOs resized (corerev %d)\n", rev);
+	BWN_VPRINTF(sc, "TX FIFOs resized (corerev %d)\n", rev);
 }

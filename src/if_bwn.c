@@ -198,6 +198,10 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, pwsearch, CTLFLAG_RWTUN, &bwn_pwsearch, 0,
 static int	bwn_pwstep = 10;
 SYSCTL_INT(_hw_bwn, OID_AUTO, pwstep, CTLFLAG_RWTUN, &bwn_pwstep, 0,
     "TX power search: gain index steps between levels (~0.5 dB each)");
+static int	bwn_ampdu_preload = 16000;
+SYSCTL_INT(_hw_bwn, OID_AUTO, ampdu_preload, CTLFLAG_RWTUN,
+    &bwn_ampdu_preload, 0, "A-MPDU: bytes the ucode preloads into the TX "
+    "FIFO before it starts an aggregate (brcmsmac PreloadSize); 0 = off");
 static int	bwn_ampdu_maxsmall = 4;
 SYSCTL_INT(_hw_bwn, OID_AUTO, ampdu_maxsmall, CTLFLAG_RWTUN,
     &bwn_ampdu_maxsmall, 0, "A-MPDU: at most this many MPDUs when they "
@@ -7580,6 +7584,10 @@ bwn_set_txhdr(struct bwn_mac *mac, struct ieee80211_node *ni,
 			    htole16(MIN(sc->sc_ampdu_len, 0xffff));
 			txhdr->body.r598.min_m_bytes = 0;
 		}
+		if (mac->mac_fw.fw_hdr_format == BWN_FW_HDR_598 &&
+		    sc->sc_ampdu_pos == BWN_AMPDU_FIRST && bwn_ampdu_preload > 0)
+			txhdr->body.r598.preload_size = htole16(
+			    MIN(sc->sc_ampdu_len, (uint32_t)bwn_ampdu_preload));
 		/*
 		 * Fallback = main MCS (b43 A-MPDU patches force an HT fallback):
 		 * an aggregate retried at a legacy fallback rate cannot work.
@@ -8882,6 +8890,10 @@ bwn_sysctl_node(struct bwn_softc *sc)
 	    "TX preparation failures");
 	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "tx_ampdu_unwind", CTLFLAG_RD, &stats->tx_ampdu_unwind, 0,
+	    "A-MPDUs dropped before publishing after a subframe failed");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "tx_hdr_fail", CTLFLAG_RD, &stats->tx_hdr_fail, 0,
 	    "TX header preparation failures");
 	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
@@ -9690,6 +9702,42 @@ bwn_tx_prep(struct bwn_softc *sc, struct ieee80211_node *ni, struct mbuf *m)
 	return (0);
 }
 
+/*
+ * Take back the first nfrm subframes of an aggregate that were queued in the
+ * ring from the slot after slot0 on but not published (only the LAST
+ * subframe starts the transfer), and complete them as failed.
+ */
+static void
+bwn_dma_ampdu_unwind(struct bwn_dma_ring *dr, int slot0, int used0, int nfrm)
+{
+	struct bwn_dma *dma = &dr->dr_mac->mac_method.dma;
+	struct bwn_dmadesc_generic *desc;
+	struct bwn_dmadesc_meta *meta;
+	int k, slot = slot0;
+
+	BWN_ASSERT_LOCKED(dr->dr_mac->mac_sc);
+
+	for (k = 0; k < nfrm; k++) {
+		slot = bwn_dma_nextslot(dr, slot);
+		dr->getdesc(dr, slot, &desc, &meta);
+		KASSERT(meta->mt_txtype == BWN_DMADESC_METATYPE_HEADER,
+		    ("%s: slot %d is no header", __func__, slot));
+		bus_dmamap_unload(dr->dr_txring_dtag, meta->mt_dmap);
+		slot = bwn_dma_nextslot(dr, slot);
+		dr->getdesc(dr, slot, &desc, &meta);
+		KASSERT(meta->mt_txtype == BWN_DMADESC_METATYPE_BODY &&
+		    meta->mt_m != NULL, ("%s: slot %d is no body", __func__,
+		    slot));
+		bus_dmamap_unload(dma->txbuf_dtag, meta->mt_dmap);
+		ieee80211_tx_complete(meta->mt_ni, meta->mt_m, 1);
+		meta->mt_m = NULL;
+		meta->mt_ni = NULL;
+		meta->mt_ampdu = BWN_AMPDU_NONE;
+	}
+	dr->dr_curslot = slot0;
+	dr->dr_usedslot = used0;
+}
+
 static void
 bwn_tx_ampdu(struct bwn_softc *sc, struct ieee80211_node *ni, struct mbuf *m0)
 {
@@ -9701,7 +9749,7 @@ bwn_tx_ampdu(struct bwn_softc *sc, struct ieee80211_node *ni, struct mbuf *m0)
 	struct ieee80211_tx_ampdu *tap;
 	uint32_t total, maxlen, l;
 	uint8_t rate, rcidx = BWN_RC_NONE;
-	int ac, tid, n = 1, i, maxfrm, error;
+	int ac, tid, n = 1, i, j, maxfrm, error, slot0, used0;
 
 	ac = M_WME_GETAC(m0);
 	tid = ieee80211_gettid(mtod(m0, struct ieee80211_frame *));
@@ -9783,6 +9831,8 @@ bwn_tx_ampdu(struct bwn_softc *sc, struct ieee80211_node *ni, struct mbuf *m0)
 			    M_SEQNO_GET(batch[n - 1]), BWN_MRETRY(batch[0]));
 	}
 
+	slot0 = dr->dr_curslot;
+	used0 = dr->dr_usedslot;
 	for (i = 0; i < (n < 0 ? -n : n); i++) {
 		if (n > 0)
 			sc->sc_ampdu_pos = (i == 0) ? BWN_AMPDU_FIRST :
@@ -9791,14 +9841,26 @@ bwn_tx_ampdu(struct bwn_softc *sc, struct ieee80211_node *ni, struct mbuf *m0)
 			sc->sc_ampdu_pos = BWN_AMPDU_NONE;
 		error = bwn_tx_start(sc, ni, batch[i]);
 		if (error != 0) {
+			/* bwn_tx_start() freed the mbuf; drop its node ref. */
 			mac->mac_stats.tx_start_fail++;
 			if_inc_counter(vap->iv_ifp, IFCOUNTER_OERRORS, 1);
 			ieee80211_free_node(ni);
-			if (n > 0 && i < n - 1) {
-				/* make sure what was queued gets published */
-				sc->sc_ampdu_pos = BWN_AMPDU_NONE;
-				dr->start_transfer(dr,
-				    bwn_dma_nextslot(dr, dr->dr_curslot));
+			if (n > 0) {
+				/*
+				 * The aggregate's length and count are
+				 * already in its first subframe and the
+				 * TX status is matched by its LAST mark:
+				 * never publish a partial aggregate.  Take
+				 * back what was queued and fail the rest.
+				 */
+				bwn_dma_ampdu_unwind(dr, slot0, used0, i);
+				for (j = i + 1; j < n; j++) {
+					if_inc_counter(vap->iv_ifp,
+					    IFCOUNTER_OERRORS, 1);
+					ieee80211_tx_complete(ni, batch[j], 1);
+				}
+				mac->mac_stats.tx_ampdu_unwind++;
+				break;
 			}
 		}
 	}

@@ -612,6 +612,7 @@ struct bwn_stats {
 	uint64_t			tx_enqueue_fail;
 	uint64_t			tx_crypto_fail;
 	uint64_t			tx_start_fail;
+	uint64_t			tx_ampdu_unwind;
 	uint64_t			tx_hdr_fail;
 	uint64_t			tx_protection_nomem;
 	uint64_t			tx_dma_header_map_fail;

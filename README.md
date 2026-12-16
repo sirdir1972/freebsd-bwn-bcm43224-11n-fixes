@@ -27,6 +27,10 @@ TCP throughput, iperf3, one stream, same laptop and AP:
 The 5 GHz channel in these tests was busy with other clients. On a
 quiet channel the numbers should be higher.
 
+Later measurement (ch 40, HT40, same AP, 13 Dec 2026, 10 s runs): download
+~70–83 Mbit/s already before item 19 (the channel was quieter than in the
+table above), upload ~51 → **~78 Mbit/s** with the TX FIFO preload (19).
+
 ## What was wrong (and fixed)
 
 All of these are bugs in the FreeBSD driver. The Linux `brcmsmac` driver was
@@ -163,6 +167,26 @@ used as the reference.
     - Short GI at MCS14/15 causes underflows too (and those rates fail
       anyway). Short GI is now used up to MCS13 only (`hw.bwn.sgimax`).
     10-minute soak test: ~2200 → ~50 PHY TX errors per minute, 0 resets.
+
+19. **TX FIFO preload for A-MPDUs.** The remaining PHY TX errors (~850 per
+    10 s during upload) were TX FIFO underflows *inside* large aggregates:
+    the ucode starts sending before enough of the aggregate is in the FIFO.
+    brcmsmac tells it how many bytes to preload (`PreloadSize` in the TX
+    header of the first subframe); bwn left that field 0. Now set from
+    `hw.bwn.ampdu_preload` (default 16000 bytes; 14000 is the smallest value
+    without errors here, 12000 still gives ~34 per 10 s). Upload on 5 GHz
+    HT40 ~51 → ~78 Mbit/s, PHY TX errors 0. `ampdu_hold=0` was also tried
+    and makes download much slower (~45 Mbit/s): the hold is needed.
+
+20. **Partial A-MPDU after a DMA error.** If one subframe failed in
+    `bwn_dma_tx_start()` (DMA mapping failure), the subframes queued so far
+    were handed to the hardware without the LAST mark. The first subframe
+    already carries the length and count of the whole aggregate, and the TX
+    status handler walks the ring until the LAST mark, so it could take
+    frames of the next aggregate. Such an aggregate is now taken back
+    completely and its frames completed as failed
+    (`dev.bwn.0.tx_ampdu_unwind`). Found in a code review; tested with
+    temporary fault injection at the first, middle and last subframe.
 
 ## Roaming between access points (wpa_supplicant)
 
@@ -302,6 +326,7 @@ ifconfig wlan0 media autoselect mode auto
 | `pwsearch` / `pwstep` | 1 / 10 | TX power search (16); gain index steps per level (~0.5 dB each) |
 | `sgimax` | 13 | highest MCS sent with short GI (18) |
 | `ampdu_maxsmall` | 4 | max MPDUs per A-MPDU when they average < 400 bytes (18) |
+| `ampdu_preload` | 16000 | bytes the ucode preloads into the TX FIFO before an A-MPDU; 0 = off (19); also a sysctl |
 | `txerr_window` | 10 | restart only after 1000 PHY TX errors within this many seconds; 0 = b43 behaviour (18) |
 | `btshare_gpio` | 1 | drive GPIO 7 (antenna 0 BT/WLAN switch) on `BT_SHARE_ANT0` boards (17) |
 | `pwc1start` | 3 | 5 GHz start level of the extra core-1 offset (× `pwstep`) |
@@ -322,8 +347,9 @@ registers; `gpio_oe` is writable).
 
 Submitted in two stages. Part 1, the pure bug fixes of the existing
 driver (9 small patches against main, no new features or tunables), is
-FreeBSD PR 301822. Part 2, the improvements above, will follow once part 1
-has been reviewed.
+FreeBSD PR 301822 (currently v3 of the series: patch 3 also clears the
+ring slot when the DMA mapping fails, found in an additional review).
+Part 2, the improvements above, will follow once part 1 has been reviewed.
 
 ## License
 

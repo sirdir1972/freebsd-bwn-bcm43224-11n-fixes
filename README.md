@@ -188,6 +188,13 @@ used as the reference.
     (`dev.bwn.0.tx_ampdu_unwind`). Found in a code review; tested with
     temporary fault injection at the first, middle and last subframe.
 
+21. **Queued TX frames left in the ring on interface down / unload.** The
+    ring was only drained when it was set up again after a HW reset. After
+    `ifconfig down` or before `kldunload` the frames stayed until detach,
+    when their nodes (and the vap) may already be freed (upstream part 1,
+    patch 3). They are now completed right after the TX engine stops.
+    Tested by unloading the module during an iperf3 upload, three times.
+
 ## Roaming between access points (wpa_supplicant)
 
 With two APs of the same network, switching AP failed every time: after a

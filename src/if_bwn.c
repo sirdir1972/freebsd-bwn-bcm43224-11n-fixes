@@ -3778,14 +3778,27 @@ bwn_dma_free_ringmemory(struct bwn_dma_ring *dr)
 static void
 bwn_dma_cleanup(struct bwn_dma_ring *dr)
 {
+	int error;
 
 	if (dr->dr_tx) {
-		bwn_dma_tx_reset(dr->dr_mac, dr->dr_base, dr->dr_type);
+		error = bwn_dma_tx_reset(dr->dr_mac, dr->dr_base, dr->dr_type);
 		if (dr->dr_type == BHND_DMA_ADDR_64BIT) {
 			BWN_DMA_WRITE(dr, BWN_DMA64_TXRINGLO, 0);
 			BWN_DMA_WRITE(dr, BWN_DMA64_TXRINGHI, 0);
 		} else
 			BWN_DMA_WRITE(dr, BWN_DMA32_TXRING, 0);
+		/*
+		 * Complete the queued frames now, while their nodes (and the
+		 * vap) still exist: after interface down or before detach
+		 * bwn_dma_setup() does not run again.  If the engine did not
+		 * stop it may still read them: leave them in the ring.
+		 */
+		if (error == 0) {
+			bwn_dma_tx_drain(dr);
+			dr->dr_curslot = -1;
+			dr->dr_usedslot = 0;
+			dr->dr_stop = 0;
+		}
 	} else {
 		bwn_dma_rx_reset(dr->dr_mac, dr->dr_base, dr->dr_type);
 		if (dr->dr_type == BHND_DMA_ADDR_64BIT) {

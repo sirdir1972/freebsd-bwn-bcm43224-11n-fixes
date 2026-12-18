@@ -1,0 +1,19 @@
+--- a/contrib/wpa/src/drivers/driver_bsd.c
++++ b/contrib/wpa/src/drivers/driver_bsd.c
+@@ -276,6 +276,16 @@
+ 
+ 	if (media < 0)
+ 		return -1;
++	/*
++	 * While associated, net80211 reports the active media as the
++	 * current one (ieee80211_media_status(): ifm_current = ifm_active),
++	 * e.g. "MCS mode 11ng".  Writing that back would pin the PHY mode
++	 * of the current band, and from then on net80211 only scans that
++	 * band (no roaming between 2.4 and 5 GHz).  Don't rewrite the media
++	 * if nothing changes.
++	 */
++	if ((media & mask) == mode)
++		return 0;
+ 	media &= ~mask;
+ 	media |= mode;
+ 	if (bsd_set_if_media(priv, media) < 0)

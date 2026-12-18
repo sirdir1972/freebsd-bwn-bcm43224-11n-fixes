@@ -215,10 +215,22 @@ event for a scan that was interrupted by traffic, and wpa_supplicant then
 refused every further scan with `FAIL-BUSY` (so no more roaming).
 With it a roam takes about 1 s (driven by the test script), and an automatic
 roam after a scan completed in about 25 ms. The proper fix belongs in net80211
-(`sta_newstate()`, RUN → AUTH case). Build:
+(`sta_newstate()`, RUN → AUTH case).
+
+`tools/wpa_supplicant/driver_bsd-mediaopt.patch` (apply after the roaming
+patch) fixes the band getting stuck: while associated, net80211 reports the
+active media as the current one (`ieee80211_media_status()`:
+`ifm_current = ifm_active`, e.g. `MCS mode 11ng`), and wpa_supplicant's
+`bsd_set_mediaopt()` writes that word back on every association. The PHY mode
+of the current band then becomes the desired mode and net80211 scans only that
+band: once on 2.4 GHz the station never went back to 5 GHz, once on 5 GHz it
+never fell back to 2.4 GHz. The patch skips the write when the operation mode
+does not change. Tested: desired mode stays `auto` across reassociations, and
+the station moved 5 → 2.4 → 5 GHz by itself. Build:
 
 ```sh
 cd /usr/src && patch -p1 < .../tools/wpa_supplicant/driver_bsd-roaming.patch
+patch -p1 < .../tools/wpa_supplicant/driver_bsd-mediaopt.patch
 cd usr.sbin/wpa && make && sudo install -m 555 \
   /usr/obj/usr/src/amd64.amd64/usr.sbin/wpa/wpa_supplicant/wpa_supplicant \
   /usr/sbin/wpa_supplicant

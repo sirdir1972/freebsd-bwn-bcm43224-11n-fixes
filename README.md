@@ -273,6 +273,17 @@ scan, so shorten that: `scanvalid 15` in `ifconfig_wlan0`
   (in b43 either).
 - Many tunables and debug sysctls left in from the analysis; needs cleanup
   before upstreaming.
+- After suspend/resume (S3) the card no longer delivers interrupts: TX
+  frames stay in the ring, authentication times out and only
+  `bwn0: device timeout` appears. Reloading the driver fixes it. Workaround:
+  `tools/resume/bwn_resume.rc` reloads `if_bwn` on resume
+  (`install -m 555 tools/resume/bwn_resume.rc /usr/local/etc/rc.d/bwn_resume`,
+  `sysrc bwn_resume_enable=YES`). `/etc/rc.resume` runs as a child of devd and
+  the reload stops devd, so the script does the work in a detached process:
+  run inline, stopping devd killed it half-way and left the system without
+  devd (no input hotplug in X: keyboard and trackpad dead after resume).
+  Tested with a real suspend: WLAN back 7 s after resume. The cause in the
+  driver (resume path) is not found yet.
 
 ## Build and install
 

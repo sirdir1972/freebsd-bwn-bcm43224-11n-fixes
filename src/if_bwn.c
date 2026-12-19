@@ -311,6 +311,9 @@ static void	bwn_queue_bar(struct bwn_softc *, struct ieee80211_node *,
 static void	bwn_bar_task(void *, int);
 SYSCTL_INT(_hw_bwn, OID_AUTO, rxstreams, CTLFLAG_RDTUN, &bwn_rxstreams, 0,
     "advertised HT RX spatial streams (1 or 2, BCM43224 is 2x2)");
+static int	bwn_fail_init = 0;
+SYSCTL_INT(_hw_bwn, OID_AUTO, fail_init, CTLFLAG_RW, &bwn_fail_init, 0,
+    "test: let the next N core inits fail");
 static int	bwn_bluetooth = 1;
 SYSCTL_INT(_hw_bwn, OID_AUTO, bluetooth, CTLFLAG_RWTUN, &bwn_bluetooth, 0,
     "Bluetooth coexistence: 0 off, 1 if the board says so, "
@@ -453,6 +456,7 @@ static void	bwn_dma_free_ringmemory(struct bwn_dma_ring *);
 static void	bwn_dma_cleanup(struct bwn_dma_ring *);
 static void	bwn_dma_tx_drain(struct bwn_dma_ring *);
 static void	bwn_dma_drop_noderefs(struct bwn_mac *);
+static void	bwn_fail_stop(struct bwn_softc *);
 static void	bwn_snd_flush(struct bwn_softc *, struct ieee80211vap *);
 static void	bwn_dma_free_descbufs(struct bwn_dma_ring *);
 static int	bwn_dma_tx_reset(struct bwn_mac *, uint16_t, int);
@@ -2373,7 +2377,8 @@ bwn_set_channel(struct ieee80211com *ic)
 	BWN_LOCK(sc);
 
 	error = bwn_switch_band(sc, ic->ic_curchan);
-	if (error)
+	/* After a failed core init the core is in reset: no register access. */
+	if (error || mac->mac_status < BWN_MAC_STATUS_INITED)
 		goto fail;
 	bwn_mac_suspend(mac);
 	bwn_set_txretry(mac, BWN_RETRY_SHORT, BWN_RETRY_LONG);
@@ -2545,9 +2550,11 @@ bwn_stop(struct bwn_softc *sc)
 }
 
 /*
- * Complete (as failed) the frames on the software send queue, all of them
- * or those of one vap, and the queued BARs.  Each frame holds a node
- * reference; ieee80211_tx_complete() runs its callback and drops it.
+ * Drop the frames on the software send queue, all of them or those of one
+ * vap, and the queued BARs.  Each frame holds a node reference.  Like
+ * ieee80211_drain_ifq(): free the reference and the frame, but run no TX
+ * callback; called with the driver lock held, and a callback may take the
+ * net80211 lock (ieee80211_new_state()), whose holders wait for ours.
  */
 static void
 bwn_snd_flush(struct bwn_softc *sc, struct ieee80211vap *vap)
@@ -2566,10 +2573,12 @@ bwn_snd_flush(struct bwn_softc *sc, struct ieee80211vap *vap)
 			mbufq_enqueue(&keep, m);
 			continue;
 		}
-		if (ni != NULL)
-			ieee80211_tx_complete(ni, m, 1);
-		else
-			m_freem(m);
+		if (ni != NULL) {
+			if_inc_counter(ni->ni_vap->iv_ifp, IFCOUNTER_OERRORS, 1);
+			m->m_pkthdr.rcvif = NULL;
+			ieee80211_free_node(ni);
+		}
+		m_freem(m);
 	}
 	while ((m = mbufq_dequeue(&keep)) != NULL)
 		mbufq_enqueue(&sc->sc_snd, m);
@@ -2678,6 +2687,12 @@ bwn_core_init(struct bwn_mac *mac)
 	    ("%s:%d: fail", __func__, __LINE__));
 
 	DPRINTF(mac->mac_sc, BWN_DEBUG_RESET, "%s: called\n", __func__);
+
+	if (bwn_fail_init > 0) {	/* test: fail the next core init(s) */
+		bwn_fail_init--;
+		device_printf(sc->sc_dev, "core init: failing on request\n");
+		return (EIO);
+	}
 
 	if ((error = bwn_core_forceclk(mac, true)))
 		return (error);
@@ -5572,8 +5587,35 @@ bwn_switch_band(struct bwn_softc *sc, struct ieee80211_channel *chan)
 
 	return (0);
 fail:
-	sc->sc_curmac = NULL;
+	/*
+	 * Keep sc_curmac: stop, init and detach need the MAC (its DMA, PHY
+	 * state and resources).  It is left uninitialized and the device
+	 * not running; "ifconfig wlan0 down up" tries bwn_init() again.
+	 */
+	sc->sc_curmac = up_dev;
+	bwn_fail_stop(sc);
 	return (err);
+}
+
+/* After a failed core init: everything stopped, nothing running. */
+static void
+bwn_fail_stop(struct bwn_softc *sc)
+{
+	struct bwn_mac *mac = sc->sc_curmac;
+
+	BWN_ASSERT_LOCKED(sc);
+	if (mac->mac_status >= BWN_MAC_STATUS_STARTED)
+		bwn_core_stop(mac);
+	if (mac->mac_status >= BWN_MAC_STATUS_INITED)
+		bwn_core_exit(mac);
+	/* No register access from callouts while the core is down. */
+	callout_stop(&sc->sc_rfswitch_ch);
+	callout_stop(&sc->sc_led_blink_ch);
+	callout_stop(&sc->sc_task_ch);
+	sc->sc_led_blinking = 0;
+	sc->sc_flags &= ~BWN_FLAG_RUNNING;
+	sc->sc_watchdog_timer = 0;
+	bwn_snd_flush(sc, NULL);
 }
 
 static void
@@ -5649,6 +5691,15 @@ bwn_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		return (error);
 
 	BWN_LOCK(sc);
+
+	/* After a failed core init the core is in reset: no register access. */
+	if (mac->mac_status < BWN_MAC_STATUS_INITED) {
+		if (nstate == IEEE80211_S_RUN)
+			memcpy(sc->sc_bssid, vap->iv_bss->ni_bssid,
+			    IEEE80211_ADDR_LEN);
+		BWN_UNLOCK(sc);
+		return (error);
+	}
 
 	bwn_led_newstate(mac, nstate);
 
@@ -6240,7 +6291,7 @@ bwn_hwreset(void *arg, int npending)
 out:
 	if (error) {
 		device_printf(sc->sc_dev, "%s: failed (%d)\n", __func__, error);
-		sc->sc_curmac = NULL;
+		bwn_fail_stop(sc);
 	}
 	BWN_UNLOCK(sc);
 }
@@ -8924,8 +8975,13 @@ bwn_rfswitch(void *arg)
 	struct bwn_mac *mac = sc->sc_curmac;
 	int cur = 0, prev = 0;
 
-	KASSERT(mac->mac_status >= BWN_MAC_STATUS_STARTED,
-	    ("%s: invalid MAC status %d", __func__, mac->mac_status));
+	/*
+	 * Not running (e.g. after a failed core init): the core may be in
+	 * reset, and reading its registers hangs the bus.  bwn_init() starts
+	 * this callout again.
+	 */
+	if (mac == NULL || mac->mac_status < BWN_MAC_STATUS_STARTED)
+		return;
 
 	if (mac->mac_phy.rev >= 3 || mac->mac_phy.type == BWN_PHYTYPE_LP
 	    || mac->mac_phy.type == BWN_PHYTYPE_N) {

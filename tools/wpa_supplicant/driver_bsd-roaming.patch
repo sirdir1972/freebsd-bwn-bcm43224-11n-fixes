@@ -1,13 +1,13 @@
 --- a/contrib/wpa/src/drivers/driver_bsd.c
 +++ b/contrib/wpa/src/drivers/driver_bsd.c
-@@ -72,7 +72,28 @@
+@@ -72,8 +72,29 @@
  	int	prev_privacy;	/* privacy state to restore on deinit */
  	int	prev_wpa;	/* wpa state to restore on deinit */
  	enum ieee80211_opmode opmode;	/* operation mode */
 +	struct os_reltime roam_start;	/* reassoc within ESS started */
 +	u8	roam_prev[ETH_ALEN];	/* BSS we are roaming away from */
  };
-+
+ 
 +/*
 + * net80211 does not send the scan complete event for a scan that was
 + * interrupted by traffic (scan_done(), ISCAN_INTERRUPT); wpa_supplicant
@@ -26,10 +26,21 @@
 +	    drv->ifname);
 +	wpa_supplicant_event(timeout_ctx, EVENT_SCAN_RESULTS, NULL);
 +}
- 
++
  /* Generic functions for hostapd and wpa_supplicant */
  
-@@ -833,11 +854,31 @@
+ static struct bsd_driver_data *
+@@ -828,16 +849,44 @@
+ 		case RTM_IEEE80211_REASSOC:
+ 			if (drv->is_ap)
+ 				break;
++			/*
++			 * Associated (with the new BSS when roaming): from
++			 * now on a DISASSOC is a real one, report it.
++			 */
++			os_memset(drv->roam_prev, 0, ETH_ALEN);
+ 			wpa_supplicant_event(drv->ctx, EVENT_ASSOC, NULL);
+ 			break;
  		case RTM_IEEE80211_DISASSOC:
  			if (drv->is_ap)
  				break;
@@ -40,7 +51,10 @@
 +				 * net80211 announces leaving the old BSS
 +				 * (RUN -> AUTH) after we already asked to
 +				 * join the new one; reporting it would abort
-+				 * the roam in progress.
++				 * the roam in progress.  The event carries no
++				 * address: only the first DISASSOC after the
++				 * roam request and before the new ASSOC (which
++				 * clears roam_prev), within 2 s, is ignored.
 +				 */
 +				os_get_reltime(&now);
 +				os_memset(drv->roam_prev, 0, ETH_ALEN);
@@ -61,7 +75,7 @@
  			wpa_supplicant_event(drv->ctx, EVENT_SCAN_RESULTS,
  					     NULL);
  			break;
-@@ -1386,6 +1427,44 @@
+@@ -1386,6 +1435,44 @@
  	mlme.im_ssid_len = params->ssid_len;
  	if (params->bssid != NULL)
  		os_memcpy(mlme.im_macaddr, params->bssid, IEEE80211_ADDR_LEN);
@@ -106,7 +120,7 @@
  	if (set80211var(drv, IEEE80211_IOC_MLME, &mlme, sizeof(mlme)) < 0)
  		return -1;
  	return ret;
-@@ -1446,8 +1525,13 @@
+@@ -1446,8 +1533,13 @@
  			  sr.sr_ssid[i].len);
  	}
  
@@ -122,7 +136,7 @@
  #else /* IEEE80211_IOC_SCAN_MAX_SSID */
  	/* set desired ssid before scan */
  	if (bsd_set_ssid(drv, params->ssids[0].ssid,
-@@ -1745,6 +1829,8 @@
+@@ -1745,6 +1837,8 @@
  {
  	struct bsd_driver_data *drv = priv;
  

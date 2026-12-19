@@ -4,8 +4,14 @@ Patches for the FreeBSD `bwn(4)` driver (Broadcom BCM43xx, with the GPL N-PHY
 code, `BWN_GPL_PHY`) that make a **BCM43224** (N-PHY rev 6, radio 2056,
 D11 core rev 23) usable with 802.11n on 2.4 GHz and **5 GHz**.
 
-Tested on a MacBook Air (2011) with FreeBSD **15.1-RELEASE** and the
-`bwn-firmware-kmod` firmware (ucode 666). Other N-PHY cards
+Tested on a MacBook Air (11", mid 2011, MacBookAir4,1) with FreeBSD
+**15.1-RELEASE**: BCM43224 rev 23, SPROM rev 8, N-PHY (analog 8, type 4)
+rev 6, radio 2056 rev 11. Firmware: the `bwn-firmware-kmod` ucode 666 for
+most measurements up to item 19; since then the laptop runs ucode 784
+(broadcom-wl-6.30.163.46, cut with b43-fwcutter, see Known limitations),
+which items 20–25 were tested with. Unless noted, throughput numbers are
+single-stream iperf3 runs of 10–60 s against a Linux host behind the same
+AP, on the channel and width given. Other N-PHY cards
 (BCM4322x/4313/43225/43227 …) may benefit as well, but are untested.
 
 If your BCM43224 connects but only gets 1–3 Mbit/s, keeps resetting
@@ -239,6 +245,20 @@ used as the reference.
     (45 s each). With music playing and the flag on, Bluetooth audio on
     2.4 GHz was unusable; on 5 GHz it was fine. Use 5 GHz for WLAN when
     using Bluetooth audio.
+26. **Failed core init (band switch, HW reset).** After a failed
+    `bwn_core_init()` the driver set `sc_curmac` to NULL, but stop, init,
+    detach and the RF switch callout still use it (NULL dereference).
+    `sc_curmac` now stays set, the device is marked not running, the
+    callouts that read registers are stopped, and `bwn_set_channel()` /
+    `bwn_newstate()` do not touch the registers while the core is in reset:
+    a register access then hangs the whole machine (seen while testing:
+    hard freeze, no panic). `ifconfig wlan0 down up` brings it back.
+    The software send queue is now flushed like `ieee80211_drain_ifq()`
+    (no TX callbacks under the driver lock; with them, `ifconfig down`
+    could deadlock). Test knob: `hw.bwn.fail_init=N` lets the next N core
+    inits fail. Tested: failed init on a 5 → 2.4 GHz switch, then
+    down/up; failed init, then unload/reload; down/up three times during
+    iperf3.
 
 ## Roaming between access points (wpa_supplicant)
 
@@ -254,7 +274,10 @@ wpa_supplicant abort the roam.
 `tools/wpa_supplicant/driver_bsd-roaming.patch` (against
 `/usr/src/contrib/wpa`) works around both in wpa_supplicant's BSD driver:
 roaming is switched to `AUTO` only for the join and back to `MANUAL` once
-the old BSS is left, and that one leave notification is ignored.
+the old BSS is left, and that one leave notification is ignored. The
+notification carries no address, so only the first one after the roam
+request, before the new association and within 2 s, is ignored; a
+disconnect after the new association is always reported.
 It also adds a scan timeout (15 s): net80211 does not send the scan-complete
 event for a scan that was interrupted by traffic, and wpa_supplicant then
 refused every further scan with `FAIL-BUSY` (so no more roaming).
@@ -300,9 +323,10 @@ scan, so shorten that: `scanvalid 15` in `ifconfig_wlan0`
   most likely this is the 2x2 channel at the test spot, not a header bug: the
   HT-SIG, L-SIG length and phyctl values were checked against brcmsmac.
   With short GI, MCS14/15 also cause PHY TX errors (18).
-- A few dozen PHY TX errors (TX FIFO underflows) per minute remain under
-  load; they are harmless since (18). TX IQ/LO calibration does not produce
-  usable results (see 14).
+- PHY TX errors (TX FIFO underflows): ~50 per minute remained in the
+  10-minute soak test after (18); with the FIFO preload (19) the upload runs
+  had 0 (10 s runs). They are harmless either way since (18). TX IQ/LO
+  calibration does not produce usable results (see 14).
 - ~9 % of aggregates get no Block-ACK (15–25 % before the TX FIFO fixes in
   18). Firmware 784 (broadcom-wl-6.30.163.46, cut with b43-fwcutter) works
   as a drop-in replacement but made no measurable difference.
@@ -310,8 +334,10 @@ scan, so shorten that: `scanvalid 15` in `ifconfig_wlan0`
   compensation stays 0. A port of brcmsmac's 5 GHz / 40 MHz variant was
   tested (not included): it gives small, repeatable coefficients but no
   measurable change in receive FER or download throughput.
-- Bluetooth with the antenna fix (17) has not been tested with a paired
-  device yet.
+- Bluetooth audio (A2DP to a speaker) with the antenna fix (17): fine
+  while WLAN is on 5 GHz; with WLAN on 2.4 GHz the audio was unusable and
+  WLAN slowed down a lot, with or without the coexistence flag (25). Keep
+  WLAN on 5 GHz when using Bluetooth audio.
 - No noise floor measurement on N-PHY (fixed value).
 - Hardware TX power control (`hw.bwn.nphy_txpwrctrl=1`) is broken: with it
   on, no rate gets through. The per-rate power offsets are never filled in
@@ -421,6 +447,14 @@ driver (9 small patches against main, no new features or tunables), is
 FreeBSD PR 301822 (currently v3 of the series: patch 3 also clears the
 ring slot when the DMA mapping fails, found in an additional review).
 Part 2, the improvements above, will follow once part 1 has been reviewed.
+The reviewer reported having applied part 1 on -head. Sent
+separately: the RX frame length check (22). Prepared, not sent yet: the raw
+TX fix from item 24.
+
+Many defaults here (TX power search, A-MPDU preload and hold, short GI
+limit, antenna GPIO, fast bandwidth switch) were tuned and verified on this
+one card only. For upstream they should stay off, or be limited to the
+BCM43224 / N-PHY rev 6, until other boards have been tested.
 
 ## License
 

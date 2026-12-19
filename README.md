@@ -7,9 +7,9 @@ D11 core rev 23) usable with 802.11n on 2.4 GHz and **5 GHz**.
 Tested on a MacBook Air (11", mid 2011, MacBookAir4,1) with FreeBSD
 **15.1-RELEASE**: BCM43224 rev 23, SPROM rev 8, N-PHY (analog 8, type 4)
 rev 6, radio 2056 rev 11. Firmware: the `bwn-firmware-kmod` ucode 666 for
-most measurements up to item 19; since then the laptop runs ucode 784
+the measurements before 7 Dec 2026; since then the laptop runs ucode 784
 (broadcom-wl-6.30.163.46, cut with b43-fwcutter, see Known limitations),
-which items 20–25 were tested with. Unless noted, throughput numbers are
+so the later items (TX FIFO fixes, review fixes) were tested with 784. Unless noted, throughput numbers are
 single-stream iperf3 runs of 10–60 s against a Linux host behind the same
 AP, on the channel and width given. Other N-PHY cards
 (BCM4322x/4313/43225/43227 …) may benefit as well, but are untested.
@@ -225,7 +225,7 @@ used as the reference.
     `bwn_tx_isfull()` had already put back on the send queue (a full ring
     while sending a BAR or management frame left a freed mbuf queued; also
     in stock FreeBSD). Frames held back on the software queue and queued
-    BARs are now completed (callbacks, node references) on stop and on vap
+    BARs are now dropped (node references freed) on stop and on vap
     delete. On RX, when no new buffer can be allocated, the continuation
     slots of a split frame are skipped as well. Builds without
     `BWN_GPL_PHY` (the N-PHY knobs then report `EOPNOTSUPP`). Power search:

@@ -446,10 +446,11 @@ Submitted in two stages. Part 1, the pure bug fixes of the existing
 driver (9 small patches against main, no new features or tunables), is
 FreeBSD PR 301822 (currently v3 of the series: patch 3 also clears the
 ring slot when the DMA mapping fails, found in an additional review).
-Part 2, the improvements above, will follow once part 1 has been reviewed.
-The reviewer reported having applied part 1 on -head. Sent
-separately: the RX frame length check (22). Prepared, not sent yet: the raw
-TX fix from item 24.
+Part 1 has landed in FreeBSD -head (December 2026). Sent separately: the
+RX frame length check (22). Prepared, not sent yet: the raw TX fix from
+item 24. Part 2, the improvements above, comes next: rebased on -head and
+split into small patches for review on reviews.freebsd.org, with the
+goal of working 11n on N-PHY before stable/16 is branched.
 
 Many defaults here (TX power search, A-MPDU preload and hold, short GI
 limit, antenna GPIO, fast bandwidth switch) were tuned and verified on this

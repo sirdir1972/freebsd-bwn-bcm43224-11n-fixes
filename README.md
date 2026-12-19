@@ -194,6 +194,14 @@ used as the reference.
     when their nodes (and the vap) may already be freed (upstream part 1,
     patch 3). They are now completed right after the TX engine stops.
     Tested by unloading the module during an iperf3 upload, three times.
+22. **RX frames longer than the buffer.** The length check used 2350 bytes
+    (`IEEE80211_MAX_LEN` + frame offset), but the RX buffers are 2048-byte
+    clusters (2024 bytes programmed into the descriptor). A frame in between
+    passed the check, was handed up with `m_len` past the end of the cluster,
+    and the slot with its tail was parsed as a frame of its own. The drop path
+    for longer frames also skipped one ring slot. Reported by FreeBSD's
+    post-commit LLM review; the same fix went upstream. Tested with 1024-byte
+    test buffers (82 split frames dropped cleanly, small frames unaffected).
 
 ## Roaming between access points (wpa_supplicant)
 

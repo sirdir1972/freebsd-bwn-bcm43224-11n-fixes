@@ -441,7 +441,7 @@ static void	bwn_dma_set_redzone(struct bwn_dma_ring *, struct mbuf *);
 static void	bwn_dma_ring_addr(void *, bus_dma_segment_t *, int, int);
 static int	bwn_dma_freeslot(struct bwn_dma_ring *);
 static int	bwn_dma_nextslot(struct bwn_dma_ring *, int);
-static void	bwn_dma_rxeof(struct bwn_dma_ring *, int *);
+static void	bwn_dma_rxeof(struct bwn_dma_ring *, int *, int);
 static int	bwn_dma_newbuf(struct bwn_dma_ring *,
 		    struct bwn_dmadesc_generic *, struct bwn_dmadesc_meta *,
 		    int);
@@ -3259,20 +3259,18 @@ bwn_dma_ringsetup(struct bwn_mac *mac, int controller_index,
 			switch (mac->mac_fw.fw_hdr_format) {
 			case BWN_FW_HDR_351:
 			case BWN_FW_HDR_410:
-				dr->dr_rx_bufsize =
-				    BWN_DMA0_RX_BUFFERSIZE_FW351;
 				dr->dr_frameoffset =
 				    BWN_DMA0_RX_FRAMEOFFSET_FW351;
 				break;
 			case BWN_FW_HDR_598:
-				dr->dr_rx_bufsize =
-				    BWN_DMA0_RX_BUFFERSIZE_FW598;
 				dr->dr_frameoffset =
 				    BWN_DMA0_RX_FRAMEOFFSET_FW598;
 				break;
 			}
 		} else
 			KASSERT(0 == 1, ("%s:%d: fail", __func__, __LINE__));
+		/* What bwn_dma_newbuf() programs into each RX descriptor. */
+		dr->dr_rx_bufsize = MCLBYTES - sizeof(struct bwn_rxhdr4);
 	}
 
 	error = bwn_dma_allocringmemory(dr);
@@ -6038,7 +6036,7 @@ bwn_dma_rx(struct bwn_dma_ring *dr)
 
 	slot = dr->dr_curslot;
 	for (; slot != curslot; slot = bwn_dma_nextslot(dr, slot))
-		bwn_dma_rxeof(dr, &slot);
+		bwn_dma_rxeof(dr, &slot, curslot);
 
 	bus_dmamap_sync(dr->dr_ring_dtag, dr->dr_ring_dmap,
 	    BUS_DMASYNC_PREWRITE);
@@ -6233,7 +6231,7 @@ bwn_dma_nextslot(struct bwn_dma_ring *dr, int slot)
 }
 
 static void
-bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot)
+bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot, int curslot)
 {
 	struct bwn_mac *mac = dr->dr_mac;
 	struct bwn_softc *sc = mac->mac_sc;
@@ -6270,22 +6268,28 @@ bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot)
 		m_freem(m);
 		return;
 	}
-	if (len > dr->dr_rx_bufsize) {
-		tmp = len;
-		while (1) {
+	if (len + dr->dr_frameoffset > dr->dr_rx_bufsize) {
+		/*
+		 * The frame did not fit into the buffer and the hardware
+		 * continued it in the following slot(s).  Drop it and hand
+		 * those buffers back.  Leave *slot at the last slot of the
+		 * frame: bwn_dma_rx() advances it to the next one.  Never go
+		 * past the slots the hardware has completed.
+		 */
+		tmp = len + dr->dr_frameoffset - dr->dr_rx_bufsize;
+		while (tmp > 0 && bwn_dma_nextslot(dr, *slot) != curslot) {
+			*slot = bwn_dma_nextslot(dr, *slot);
 			dr->getdesc(dr, *slot, &desc, &meta);
 			bwn_dma_set_redzone(dr, meta->mt_m);
 			bus_dmamap_sync(dma->rxbuf_dtag, meta->mt_dmap,
 			    BUS_DMASYNC_PREWRITE);
-			*slot = bwn_dma_nextslot(dr, *slot);
 			cnt++;
 			tmp -= dr->dr_rx_bufsize;
-			if (tmp <= 0)
-				break;
 		}
 		BWN_RXLOG(sc, "too small buffer "
 		       "(len %u buffer %u dropped %d)\n",
-		       len, dr->dr_rx_bufsize, cnt);
+		       len, dr->dr_rx_bufsize, cnt + 1);
+		counter_u64_add(sc->sc_ic.ic_ierrors, 1);
 		m_freem(m);
 		return;
 	}
@@ -6548,8 +6552,7 @@ back:
 	/*
 	 * Setup RX buf descriptor
 	 */
-	dr->setdesc(dr, desc, meta->mt_paddr, meta->mt_m->m_len -
-	    sizeof(*hdr), 0, 0, 0);
+	dr->setdesc(dr, desc, meta->mt_paddr, dr->dr_rx_bufsize, 0, 0, 0);
 	return (error);
 }
 

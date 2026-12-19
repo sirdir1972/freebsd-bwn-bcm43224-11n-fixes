@@ -290,6 +290,9 @@ scan, so shorten that: `scanvalid 15` in `ifconfig_wlan0`
   the reload stops devd, so the script does the work in a detached process:
   run inline, stopping devd killed it half-way and left the system without
   devd (no input hotplug in X: keyboard and trackpad dead after resume).
+  Not bwn, but on the same MacBook Air: the trackpad (bcm5974) also stays
+  dead after resume; `tools/resume/bcm5974_resume.rc` reloads it 8 s after
+  resume (`sysrc bcm5974_resume_enable=YES`).
   Tested with a real suspend: WLAN back 7 s after resume. The cause in the
   driver (resume path) is not found yet.
 

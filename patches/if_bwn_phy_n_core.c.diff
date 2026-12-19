@@ -134,7 +134,7 @@
  }
  
  /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/Chains */
-@@ -3881,6 +3906,39 @@
+@@ -3881,15 +3906,50 @@
  }
  
  /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/TxPwrFix */
@@ -174,7 +174,33 @@
  static int bwn_nphy_tx_power_fix(struct bwn_mac *mac)
  {
  	struct bwn_softc *sc = mac->mac_sc;
-@@ -3942,6 +4000,23 @@
+ 	struct bwn_phy_n *nphy = mac->mac_phy.phy_n;
+ 
++	const uint32_t *table;
+ 	uint8_t txpi[2], bbmult, i;
+ 	uint16_t tmp, radio_gain, dac_gain;
+ 	uint16_t freq = bwn_get_centre_freq(mac);
+ 	uint32_t txgain;
++	int error = 0;
+ 	/* uint32_t gaintbl; rev3+ */
+ 
+ 	if (nphy->hang_avoid)
+@@ -3910,13 +3970,12 @@
+ 	} else {
+ #define	BWN_NPHY_GET_TXPI(_name, _result)				\
+ do {									\
+-	int error;							\
+ 	error = bhnd_nvram_getvar_uint8(sc->sc_dev, (_name),		\
+ 	    (_result));							\
+ 	if (error) {							\
+ 		device_printf(sc->sc_dev, "NVRAM variable %s "		\
+ 		     "unreadable: %d\n", (_name), error);		\
+-		return (error);						\
++		goto out;						\
+ 	}								\
+ } while(0)
+ 
+@@ -3942,6 +4001,28 @@
  	if (mac->mac_phy.rev < 7 &&
  	    (txpi[0] < 40 || txpi[0] > 100 || txpi[1] < 40 || txpi[1] > 100))
  		txpi[0] = txpi[1] = 91;
@@ -192,13 +218,45 @@
 +				txpi[i] = nphy->txpi.user[i];
 +		if (nphy->txpi.force >= 0 && nphy->txpi.force <= 127)
 +			txpi[0] = txpi[1] = nphy->txpi.force;
-+		nphy->txpi.used[0] = txpi[0];
-+		nphy->txpi.used[1] = txpi[1];
++	}
++
++	/* Check the table before programming either core. */
++	table = bwn_nphy_get_tx_gain_table(mac);
++	if (table == NULL) {
++		error = ENXIO;
++		goto out;
 +	}
  
  	/*
  	for (i = 0; i < 2; i++) {
-@@ -4660,26 +4735,35 @@
+@@ -3951,10 +4032,6 @@
+ 	*/
+ 
+ 	for (i = 0; i < 2; i++) {
+-		const uint32_t *table = bwn_nphy_get_tx_gain_table(mac);
+-
+-		if (!table)
+-			break;
+ 		txgain = *(table + txpi[i]);
+ 
+ 		if (mac->mac_phy.rev >= 3)
+@@ -4003,11 +4080,14 @@
+ 	}
+ 
+ 	BWN_PHY_MASK(mac, BWN_NPHY_BPHY_CTL2, ~BWN_NPHY_BPHY_CTL2_LUT);
++	nphy->txpi.used[0] = txpi[0];
++	nphy->txpi.used[1] = txpi[1];
+ 
++out:
+ 	if (nphy->hang_avoid)
+ 		bwn_nphy_stay_in_carrier_search(mac, 0);
+ 
+-	return (0);
++	return (error);
+ }
+ 
+ static void bwn_nphy_ipa_internal_tssi_setup(struct bwn_mac *mac)
+@@ -4660,26 +4740,35 @@
  #endif
  
  /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/CalcRxIqComp */
@@ -238,7 +296,7 @@
  	bwn_nphy_rx_iq_est(mac, &est, 0x4000, 32, false);
  	new = old;
  
-@@ -4696,41 +4780,65 @@
+@@ -4696,41 +4785,65 @@
  			continue;
  		}
  
@@ -295,7 +353,7 @@
  		}
 -		if (tmp == 0) {
 +		if (denominator == 0) {
- 			error = true;
++			error = true;
 +			reason = "zero Q-power denominator";
 +			break;
 +		}
@@ -311,7 +369,7 @@
 +		b = (int32_t)bwn_sqrt(mac, radicand) - (1 << 10);
 +
 +		if (a < -512 || a > 511 || b < -512 || b > 511) {
-+			error = true;
+ 			error = true;
 +			reason = "RX-IQ coefficient outside signed 10-bit range";
  			break;
  		}
@@ -319,7 +377,7 @@
  
  		if (i == 0 && (mask & 0x1)) {
  			if (mac->mac_phy.rev >= 3) {
-@@ -4751,10 +4859,20 @@
+@@ -4751,10 +4864,20 @@
  		}
  	}
  
@@ -341,7 +399,7 @@
  }
  
  /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/TxIqWar */
-@@ -4774,7 +4892,9 @@
+@@ -4774,7 +4897,9 @@
  {
  	struct bwn_phy_n *nphy = mac->mac_phy.phy_n;
  
@@ -352,7 +410,7 @@
  	int tone[2] = { 57, 58 };
  	uint32_t noise[2] = { 0x3FF, 0x3FF };
  
-@@ -5010,6 +5130,28 @@
+@@ -5010,6 +5135,28 @@
  }
  
  /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/TxCalRadioSetup */
@@ -381,7 +439,7 @@
  static void bwn_nphy_tx_cal_radio_setup(struct bwn_mac *mac)
  {
  	struct bwn_phy *phy = &mac->mac_phy;
-@@ -5027,17 +5169,17 @@
+@@ -5027,17 +5174,17 @@
  		tmp = (i == 0) ? 0x2000 : 0x3000;
  		offset = i * 11;
  
@@ -410,7 +468,7 @@
  
  		if (bwn_current_band(mac) == BWN_BAND_5G) {
  			BWN_RF_WRITE(mac, tmp | B2055_CAL_RVARCTL, 0x0A);
-@@ -5494,7 +5636,7 @@
+@@ -5494,7 +5641,7 @@
  
  	for (i = 0; i < 4; i++) {
  		if (mac->mac_phy.rev >= 3)
@@ -419,7 +477,7 @@
  		else
  			coef[i] = 0;
  	}
-@@ -5574,6 +5716,7 @@
+@@ -5574,6 +5721,7 @@
  	uint16_t gain[2];
  	struct bwn_nphy_iqcal_params params[2];
  	bool updated[2] = { };
@@ -427,7 +485,7 @@
  
  	bwn_nphy_stay_in_carrier_search(mac, true);
  
-@@ -5625,8 +5768,9 @@
+@@ -5625,8 +5773,9 @@
  		freq = 5000;
  
  	if (nphy->mphase_cal_phase_id > 2)
@@ -439,7 +497,7 @@
  	else
  		error = bwn_nphy_tx_tone(mac, freq, 250, true, false, false);
  
-@@ -5713,10 +5857,20 @@
+@@ -5713,10 +5862,20 @@
  			BWN_PHY_WRITE(mac, BWN_NPHY_IQLOCAL_CMD, cmd);
  			for (i = 0; i < 2000; i++) {
  				tmp = BWN_PHY_READ(mac, BWN_NPHY_IQLOCAL_CMD);
@@ -461,7 +519,7 @@
  
  			bwn_ntab_read_bulk(mac, BWN_NTAB16(15, 96), length,
  						buffer);
-@@ -5733,8 +5887,14 @@
+@@ -5733,8 +5892,14 @@
  		last = (mac->mac_phy.rev < 3) ? 6 : 7;
  
  		if (!mphase || nphy->mphase_cal_phase_id == last) {
@@ -478,7 +536,7 @@
  			if (mac->mac_phy.rev < 3) {
  				buffer[0] = 0;
  				buffer[1] = 0;
-@@ -5766,14 +5926,20 @@
+@@ -5766,14 +5931,20 @@
  						nphy->mphase_txcal_bestcoeffs);
  		}
  
@@ -502,7 +560,7 @@
  		bwn_nphy_tx_iq_workaround(mac);
  
  	if (mac->mac_phy.rev >= 4)
-@@ -5953,8 +6119,8 @@
+@@ -5953,8 +6124,8 @@
  						false, false, true);
  				playtone = false;
  			} else {
@@ -513,7 +571,7 @@
  			}
  
  			if (ret == 0) {
-@@ -5972,8 +6138,8 @@
+@@ -5972,8 +6143,8 @@
  				} else {
  					bwn_nphy_calc_rx_iq_comp(mac, 1 << i);
  				}
@@ -523,7 +581,7 @@
  
  			if (ret != 0)
  				break;
-@@ -6000,10 +6166,351 @@
+@@ -6000,10 +6171,351 @@
  	return ret;
  }
  
@@ -876,7 +934,7 @@
  }
  
  /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/CalRxIq */
-@@ -6347,6 +6854,15 @@
+@@ -6347,6 +6859,15 @@
  	bwn_nphy_tx_power_ctl_setup(mac);
  	bwn_nphy_tx_gain_table_upload(mac);
  
@@ -892,7 +950,7 @@
  	if (nphy->phyrxchain != 3)
  		bwn_nphy_set_rx_core_state(mac, nphy->phyrxchain);
  	if (nphy->mphase_cal_phase_id > 0)
-@@ -6395,8 +6911,25 @@
+@@ -6395,8 +6916,25 @@
  					target = bwn_nphy_get_tx_gains(mac);
  				}
  				if (!bwn_nphy_cal_tx_iq_lo(mac, target, true, false))
@@ -919,7 +977,7 @@
  			} else if (nphy->mphase_cal_phase_id == 0)
  				;/* N PHY Periodic Calibration with arg 3 */
  		} else {
-@@ -6538,7 +7071,14 @@
+@@ -6538,7 +7076,14 @@
  				if ((ch >= 5 && ch <= 8) || ch == 13 || ch == 14)
  					spuravoid = BHND_PMU_SPURAVOID_M1;
  			} else { /* 40MHz */
@@ -935,7 +993,7 @@
  				    (ch == 38 || ch == 102 || ch == 118) &&
  				    sc->sc_cid.chip_id == BHND_CHIPID_BCM4716)
  					spuravoid = BHND_PMU_SPURAVOID_M1;
-@@ -6618,7 +7158,20 @@
+@@ -6618,7 +7163,20 @@
  		; /* TODO: BMAC BW Set (channel_type) */
  #endif
  
@@ -957,7 +1015,7 @@
  		BWN_PHY_SET(mac, BWN_NPHY_RXCTL, BWN_NPHY_RXCTL_BSELU20);
  		if (phy->rev >= 7)
  			BWN_PHY_SET(mac, 0x310, 0x8000);
-@@ -6673,6 +7226,9 @@
+@@ -6673,6 +7231,9 @@
  	if (!nphy)
  		return -ENOMEM;
  
@@ -967,7 +1025,7 @@
  	mac->mac_phy.phy_n = nphy;
  
  	return 0;
-@@ -6684,11 +7240,20 @@
+@@ -6684,11 +7245,20 @@
  	struct bwn_softc *sc = mac->mac_sc;
  	struct bwn_phy *phy = &mac->mac_phy;
  	struct bwn_phy_n *nphy = phy->phy_n;
@@ -988,7 +1046,7 @@
  	nphy->spur_avoid = (phy->rev >= 3) ?
  				BWN_SPUR_AVOID_AUTO : BWN_SPUR_AVOID_DISABLE;
  	nphy->gain_boost = true; /* this way we follow wl, assume it is true */
-@@ -6720,6 +7285,22 @@
+@@ -6720,6 +7290,22 @@
  		}
  	}
  
@@ -1011,7 +1069,7 @@
  	if (mac->mac_phy.rev >= 3) {
  		uint8_t extpa_gain2g, extpa_gain5g;
  
-@@ -6741,6 +7322,32 @@
+@@ -6741,6 +7327,32 @@
  
  		nphy->ipa2g_on = (extpa_gain2g == 2);
  		nphy->ipa5g_on = (extpa_gain5g == 2);
@@ -1044,7 +1102,7 @@
  	}
  
  	return (0);
-@@ -6937,4 +7544,143 @@
+@@ -6937,4 +7549,147 @@
  		return 1;
  	return 36;
  }
@@ -1170,21 +1228,25 @@
 +		return (ENXIO);
 +	if (off0 < 0 || off0 > 64 || off1 < 0 || off1 > 64)
 +		return (EINVAL);
-+	if (off0 == nphy->txpi.offset[0] && off1 == nphy->txpi.offset[1])
++	/* The offsets only act on the fixed gain index (no HW TPC). */
++	if (mac->mac_phy.rev < 3 || nphy->txpwrctrl)
++		return (EOPNOTSUPP);
++	if (off0 == nphy->txpi.offset[0] && off1 == nphy->txpi.offset[1] &&
++	    mac->mac_status >= BWN_MAC_STATUS_INITED)
 +		return (0);
 +	old0 = nphy->txpi.offset[0];
 +	old1 = nphy->txpi.offset[1];
 +	nphy->txpi.offset[0] = off0;
 +	nphy->txpi.offset[1] = off1;
-+	if (mac->mac_phy.rev >= 3 && !nphy->txpwrctrl &&
-+	    mac->mac_status >= BWN_MAC_STATUS_INITED) {
-+		bwn_mac_suspend(mac);
-+		error = bwn_nphy_tx_power_fix(mac);
-+		bwn_mac_enable(mac);
-+		if (error) {
-+			nphy->txpi.offset[0] = old0;
-+			nphy->txpi.offset[1] = old1;
-+		}
++	/* Not initialized: kept for the next core init, not on air yet. */
++	if (mac->mac_status < BWN_MAC_STATUS_INITED)
++		return (EAGAIN);
++	bwn_mac_suspend(mac);
++	error = bwn_nphy_tx_power_fix(mac);
++	bwn_mac_enable(mac);
++	if (error) {
++		nphy->txpi.offset[0] = old0;
++		nphy->txpi.offset[1] = old1;
 +	}
 +	return (error);
 +}

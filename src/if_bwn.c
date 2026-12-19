@@ -150,6 +150,7 @@ static int	bwn_cwfix = 0;	/* 2^n-1 values tested worse with ucode rev 666 */
 SYSCTL_INT(_hw_bwn, OID_AUTO, cwfix, CTLFLAG_RDTUN, &bwn_cwfix, 0,
     "load real CWmin/CWmax (2^n-1) into firmware QoS params, like b43");
 static int	bwn_sysctl_ifs(SYSCTL_HANDLER_ARGS);
+static int	bwn_sysctl_btcoex(SYSCTL_HANDLER_ARGS);
 static int	bwn_sysctl_macstat(SYSCTL_HANDLER_ARGS);
 static int	bwn_sysctl_shm(SYSCTL_HANDLER_ARGS);
 static int	bwn_sysctl_txring(SYSCTL_HANDLER_ARGS);
@@ -181,6 +182,26 @@ int	bwn_nphy_perical(struct bwn_mac *, int, int *);
 int	bwn_nphy_set_txpi(struct bwn_mac *, int, int, int *, int *);
 int	bwn_nphy_set_txpi_offset(struct bwn_mac *, int, int);
 int	bwn_nphy_rxiq_access(struct bwn_mac *, int, int16_t *);
+#define	BWN_HAVE_NPHY	1
+#else
+/* Without the N-PHY code the N-PHY tuning knobs are not available. */
+#define	BWN_HAVE_NPHY	0
+static inline int
+bwn_nphy_set_txpi(struct bwn_mac *mac, int a, int b, int *u0, int *u1)
+{
+	*u0 = *u1 = -1;
+	return (EOPNOTSUPP);
+}
+static inline int
+bwn_nphy_set_txpi_offset(struct bwn_mac *mac, int a, int b)
+{
+	return (EOPNOTSUPP);
+}
+static inline int
+bwn_nphy_rxiq_access(struct bwn_mac *mac, int wr, int16_t *v)
+{
+	return (EOPNOTSUPP);
+}
 #endif
 static void	bwn_percal_run(struct bwn_mac *, const char *);
 static void	bwn_percal_check(struct bwn_mac *, int);
@@ -292,7 +313,8 @@ SYSCTL_INT(_hw_bwn, OID_AUTO, rxstreams, CTLFLAG_RDTUN, &bwn_rxstreams, 0,
     "advertised HT RX spatial streams (1 or 2, BCM43224 is 2x2)");
 static int	bwn_bluetooth = 1;
 SYSCTL_INT(_hw_bwn, OID_AUTO, bluetooth, CTLFLAG_RWTUN, &bwn_bluetooth, 0,
-    "turns on Bluetooth Coexistence");
+    "Bluetooth coexistence: 0 off, 1 if the board says so, "
+    "2 force (test), 3 force the alternate GPIO variant (test)");
 static int	bwn_hwpctl = 0;
 SYSCTL_INT(_hw_bwn, OID_AUTO, hwpctl, CTLFLAG_RW, &bwn_hwpctl, 0,
     "uses H/W power control");
@@ -431,6 +453,7 @@ static void	bwn_dma_free_ringmemory(struct bwn_dma_ring *);
 static void	bwn_dma_cleanup(struct bwn_dma_ring *);
 static void	bwn_dma_tx_drain(struct bwn_dma_ring *);
 static void	bwn_dma_drop_noderefs(struct bwn_mac *);
+static void	bwn_snd_flush(struct bwn_softc *, struct ieee80211vap *);
 static void	bwn_dma_free_descbufs(struct bwn_dma_ring *);
 static int	bwn_dma_tx_reset(struct bwn_mac *, uint16_t, int);
 static void	bwn_dma_rx(struct bwn_dma_ring *);
@@ -441,6 +464,7 @@ static void	bwn_dma_set_redzone(struct bwn_dma_ring *, struct mbuf *);
 static void	bwn_dma_ring_addr(void *, bus_dma_segment_t *, int, int);
 static int	bwn_dma_freeslot(struct bwn_dma_ring *);
 static int	bwn_dma_nextslot(struct bwn_dma_ring *, int);
+static int	bwn_dma_rx_skip(struct bwn_dma_ring *, int *, int, int);
 static void	bwn_dma_rxeof(struct bwn_dma_ring *, int *, int);
 static int	bwn_dma_newbuf(struct bwn_dma_ring *,
 		    struct bwn_dmadesc_generic *, struct bwn_dmadesc_meta *,
@@ -1255,8 +1279,11 @@ bwn_start(struct bwn_softc *sc)
 			}
 		}
 		m = mbufq_dequeue(&sc->sc_snd);
-		if (bwn_tx_isfull(sc, m))
+		if (bwn_tx_isfull(sc, m)) {
+			/* Keep it at the head until the ring has room. */
+			mbufq_prepend(&sc->sc_snd, m);
 			break;
+		}
 		ni = (struct ieee80211_node *) m->m_pkthdr.rcvif;
 		if (ni == NULL) {
 			device_printf(sc->sc_dev, "unexpected NULL ni\n");
@@ -1316,7 +1343,6 @@ bwn_tx_isfull(struct bwn_softc *sc, struct mbuf *m)
 	}
 	return (0);
 full:
-	mbufq_prepend(&sc->sc_snd, m);
 	return (1);
 }
 
@@ -2206,16 +2232,17 @@ bwn_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 {
 	struct ieee80211com *ic = ni->ni_ic;
 	struct bwn_softc *sc = ic->ic_softc;
-	struct bwn_mac *mac = sc->sc_curmac;
+	struct bwn_mac *mac;
 	int error;
 
-	if ((sc->sc_flags & BWN_FLAG_RUNNING) == 0 ||
+	BWN_LOCK(sc);
+	mac = sc->sc_curmac;
+	if ((sc->sc_flags & BWN_FLAG_RUNNING) == 0 || mac == NULL ||
 	    mac->mac_status < BWN_MAC_STATUS_STARTED) {
+		BWN_UNLOCK(sc);
 		m_freem(m);
 		return (ENETDOWN);
 	}
-
-	BWN_LOCK(sc);
 	if (bwn_tx_isfull(sc, m)) {
 		m_freem(m);
 		BWN_UNLOCK(sc);
@@ -2439,7 +2466,10 @@ bwn_vap_delete(struct ieee80211vap *vap)
 	BWN_LOCK(sc);
 	TAILQ_FOREACH(mac, &sc->sc_maclist, mac_list)
 		bwn_dma_drop_noderefs(mac);
+	bwn_snd_flush(sc, vap);
 	BWN_UNLOCK(sc);
+	/* A running BAR task may still hold references of this vap. */
+	taskqueue_drain(taskqueue_thread, &sc->sc_bar_task);
 
 	ieee80211_ratectl_deinit(vap);
 	ieee80211_vap_detach(vap);
@@ -2509,6 +2539,49 @@ bwn_stop(struct bwn_softc *sc)
 	sc->sc_rf_enabled = 0;
 
 	sc->sc_flags &= ~BWN_FLAG_RUNNING;
+
+	/* Frames held back for aggregation or retry must not go out later. */
+	bwn_snd_flush(sc, NULL);
+}
+
+/*
+ * Complete (as failed) the frames on the software send queue, all of them
+ * or those of one vap, and the queued BARs.  Each frame holds a node
+ * reference; ieee80211_tx_complete() runs its callback and drops it.
+ */
+static void
+bwn_snd_flush(struct bwn_softc *sc, struct ieee80211vap *vap)
+{
+	struct ieee80211_node *ni;
+	struct mbufq keep;
+	struct mbuf *m;
+	int i, n;
+
+	BWN_ASSERT_LOCKED(sc);
+
+	mbufq_init(&keep, INT_MAX);
+	while ((m = mbufq_dequeue(&sc->sc_snd)) != NULL) {
+		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
+		if (vap != NULL && ni != NULL && ni->ni_vap != vap) {
+			mbufq_enqueue(&keep, m);
+			continue;
+		}
+		if (ni != NULL)
+			ieee80211_tx_complete(ni, m, 1);
+		else
+			m_freem(m);
+	}
+	while ((m = mbufq_dequeue(&keep)) != NULL)
+		mbufq_enqueue(&sc->sc_snd, m);
+
+	for (i = 0, n = 0; i < sc->sc_nbar; i++) {
+		if (vap == NULL || sc->sc_bar[i].ni->ni_vap == vap) {
+			ieee80211_free_node(sc->sc_bar[i].ni);
+			sc->sc_bar[i].ni = NULL;
+		} else
+			sc->sc_bar[n++] = sc->sc_bar[i];
+	}
+	sc->sc_nbar = n;
 }
 
 static void
@@ -4050,13 +4123,18 @@ bwn_bt_enable(struct bwn_mac *mac)
 
 	if (bwn_bluetooth == 0)
 		return;
-	if ((sc->sc_board_info.board_flags & BHND_BFL_BTCOEX) == 0)
-		return;
-	if (mac->mac_phy.type != BWN_PHYTYPE_B && !mac->mac_phy.gmode)
-		return;
+	if (bwn_bluetooth == 1) {
+		if ((sc->sc_board_info.board_flags & BHND_BFL_BTCOEX) == 0)
+			return;
+		if (mac->mac_phy.type != BWN_PHYTYPE_B &&
+		    !mac->mac_phy.gmode)
+			return;
+	}
 
 	hf = bwn_hf_read(mac);
-	if (sc->sc_board_info.board_flags & BHND_BFL_BTC2WIRE_ALTGPIO)
+	hf &= ~(BWN_HF_BT_COEXIST | BWN_HF_BT_COEXISTALT);
+	if (bwn_bluetooth == 3 || (bwn_bluetooth == 1 &&
+	    (sc->sc_board_info.board_flags & BHND_BFL_BTC2WIRE_ALTGPIO)))
 		hf |= BWN_HF_BT_COEXISTALT;
 	else
 		hf |= BWN_HF_BT_COEXIST;
@@ -6237,6 +6315,28 @@ bwn_dma_nextslot(struct bwn_dma_ring *dr, int slot)
 	return (slot + 1);
 }
 
+static int
+bwn_dma_rx_skip(struct bwn_dma_ring *dr, int *slot, int curslot, int len)
+{
+	struct bwn_dma *dma = &dr->dr_mac->mac_method.dma;
+	struct bwn_dmadesc_generic *desc;
+	struct bwn_dmadesc_meta *meta;
+	int cnt = 0, tmp;
+
+	/* Hand back the continuation slots of a frame that is dropped. */
+	tmp = len + dr->dr_frameoffset - dr->dr_rx_bufsize;
+	while (tmp > 0 && bwn_dma_nextslot(dr, *slot) != curslot) {
+		*slot = bwn_dma_nextslot(dr, *slot);
+		dr->getdesc(dr, *slot, &desc, &meta);
+		bwn_dma_set_redzone(dr, meta->mt_m);
+		bus_dmamap_sync(dma->rxbuf_dtag, meta->mt_dmap,
+		    BUS_DMASYNC_PREWRITE);
+		cnt++;
+		tmp -= dr->dr_rx_bufsize;
+	}
+	return (cnt);
+}
+
 static void
 bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot, int curslot)
 {
@@ -6248,7 +6348,6 @@ bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot, int curslot)
 	struct bwn_rxhdr4 *rxhdr;
 	struct mbuf *m;
 	uint32_t macstat;
-	int32_t tmp;
 	int cnt = 0;
 	uint16_t len;
 
@@ -6257,13 +6356,22 @@ bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot, int curslot)
 	bus_dmamap_sync(dma->rxbuf_dtag, meta->mt_dmap, BUS_DMASYNC_POSTREAD);
 	m = meta->mt_m;
 
+	/* Before bwn_dma_newbuf(): on failure it clears this header. */
+	rxhdr = mtod(m, struct bwn_rxhdr4 *);
+	len = le16toh(rxhdr->frame_len);
+
 	if (bwn_dma_newbuf(dr, desc, meta, 0)) {
+		/*
+		 * No new buffer: this one went back to the ring.  If the frame
+		 * continued in the following slots, skip those too, or their
+		 * data would be parsed as a frame header.
+		 */
+		if (len > 0 && len + dr->dr_frameoffset > dr->dr_rx_bufsize)
+			bwn_dma_rx_skip(dr, slot, curslot, len);
 		counter_u64_add(sc->sc_ic.ic_ierrors, 1);
 		return;
 	}
 
-	rxhdr = mtod(m, struct bwn_rxhdr4 *);
-	len = le16toh(rxhdr->frame_len);
 	if (len <= 0) {
 		counter_u64_add(sc->sc_ic.ic_ierrors, 1);
 		m_freem(m);
@@ -6283,16 +6391,7 @@ bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot, int curslot)
 		 * frame: bwn_dma_rx() advances it to the next one.  Never go
 		 * past the slots the hardware has completed.
 		 */
-		tmp = len + dr->dr_frameoffset - dr->dr_rx_bufsize;
-		while (tmp > 0 && bwn_dma_nextslot(dr, *slot) != curslot) {
-			*slot = bwn_dma_nextslot(dr, *slot);
-			dr->getdesc(dr, *slot, &desc, &meta);
-			bwn_dma_set_redzone(dr, meta->mt_m);
-			bus_dmamap_sync(dma->rxbuf_dtag, meta->mt_dmap,
-			    BUS_DMASYNC_PREWRITE);
-			cnt++;
-			tmp -= dr->dr_rx_bufsize;
-		}
+		cnt = bwn_dma_rx_skip(dr, slot, curslot, len);
 		BWN_RXLOG(sc, "too small buffer "
 		       "(len %u buffer %u dropped %d)\n",
 		       len, dr->dr_rx_bufsize, cnt + 1);
@@ -8998,6 +9097,11 @@ bwn_sysctl_node(struct bwn_softc *sc)
 	    "N-PHY TX gain index core0/core1 (write: 0-127, -1 = SPROM)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "btcoex", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    bwn_sysctl_btcoex, "A",
+	    "debug: BT coexistence state; write 0/1/2 = off/on/alternate now");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "ifs", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    bwn_sysctl_ifs, "A", "IFS slot register / shm slot / QoS BE params");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
@@ -9295,7 +9399,7 @@ bwn_pw_apply_task(void *arg, int npending)
 	struct bwn_mac *mac;
 
 	struct bwn_pw *pw = &sc->sc_pw;
-	int w0, w1;
+	int error, w0, w1;
 
 	BWN_LOCK(sc);
 	if (sc->sc_flags & BWN_FLAG_INVALID) {
@@ -9306,16 +9410,30 @@ bwn_pw_apply_task(void *arg, int npending)
 	mac = sc->sc_curmac;
 	w0 = pw->want0;
 	w1 = pw->want1;
-	if (mac != NULL && mac->mac_phy.type == BWN_PHYTYPE_N &&
-	    bwn_nphy_set_txpi_offset(mac, w0, w1) == 0) {
+	if (mac != NULL && mac->mac_phy.type == BWN_PHYTYPE_N)
+		error = bwn_nphy_set_txpi_offset(mac, w0, w1);
+	else
+		error = ENXIO;
+	if (error == 0) {
 		pw->applied0 = w0;
 		pw->applied1 = w1;
 		/* Rate statistics count from the moment the level is on air. */
 		memset(sc->sc_rc.att, 0, sizeof(sc->sc_rc.att));
 		memset(sc->sc_rc.succ, 0, sizeof(sc->sc_rc.succ));
 		pw->cnt = 0;
+	} else if (error == EOPNOTSUPP) {
+		/*
+		 * Offsets have no effect here (hardware power control, old
+		 * PHY): stop searching until the next association.
+		 */
+		pw->unsup = 1;
+		pw->want0 = pw->want1 = pw->applied0 = pw->applied1 = 0;
+		pw->cur = pw->home = 0;
 	} else {
-		/* Unknown state: bwn_pw_update() retries and skips samples. */
+		/*
+		 * Failed, or only stored for the next core init (EAGAIN):
+		 * not on air.  bwn_pw_update() retries and skips samples.
+		 */
 		pw->applied0 = pw->applied1 = -1;
 		pw->apply_fail++;
 	}
@@ -9365,6 +9483,7 @@ bwn_pw_reset(struct bwn_softc *sc)
 
 	pw->cur = pw->home = pw->phase = pw->cnt = 0;
 	pw->dir = 0;
+	pw->unsup = 0;
 	memset(pw->valid, 0, sizeof(pw->valid));
 	memset(pw->tp, 0, sizeof(pw->tp));
 	pw->want0 = pw->want1 = 0;
@@ -9387,14 +9506,14 @@ bwn_pw_update(struct bwn_softc *sc, int natt)
 	struct bwn_rc *rc = &sc->sc_rc;
 	int cand, tph, a, b, i, d = 0;
 
-	if (!bwn_pwsearch || bwn_rc_fix >= 0 || !rc->ht ||
+	if (!BWN_HAVE_NPHY || !bwn_pwsearch || bwn_rc_fix >= 0 || !rc->ht ||
 	    sc->sc_curmac == NULL ||
 	    sc->sc_curmac->mac_phy.type != BWN_PHYTYPE_N) {
 		if (pw->cur != 0 && !pw->pending)
 			bwn_pw_reset(sc);
 		return;
 	}
-	if (pw->pending)
+	if (pw->pending || pw->unsup)
 		return;
 	if (pw->applied0 != pw->want0 || pw->applied1 != pw->want1) {
 		/* Last apply failed: retry, and don't attribute samples. */
@@ -9451,7 +9570,20 @@ bwn_rc_select(struct bwn_softc *sc, struct ieee80211_node *ni, uint8_t *idxp)
 		return (ni->ni_rates.rs_rates[0] & IEEE80211_RATE_VAL);
 	}
 	if ((ticks - rc->last_update) >= hz / 10) {
-		int natt = bwn_rc_update_stats(rc);
+		int natt;
+
+		/*
+		 * Samples taken while a power level change is pending or
+		 * failed belong to no known level: drop them before they go
+		 * into the rate probabilities.
+		 */
+		if (sc->sc_pw.pending ||
+		    sc->sc_pw.applied0 != sc->sc_pw.want0 ||
+		    sc->sc_pw.applied1 != sc->sc_pw.want1) {
+			memset(rc->att, 0, sizeof(rc->att));
+			memset(rc->succ, 0, sizeof(rc->succ));
+		}
+		natt = bwn_rc_update_stats(rc);
 
 		rc->last_update = ticks;
 		bwn_pw_update(sc, natt);
@@ -9512,6 +9644,59 @@ bwn_rc_tx_complete(struct bwn_softc *sc, struct ieee80211_node *ni,
 		rc->succ[idx]++;
 }
 
+/*
+ * Debug: show why BT coexistence is (not) on, and switch the firmware
+ * host flag at run time (until the next core init).
+ */
+static int
+bwn_sysctl_btcoex(SYSCTL_HANDLER_ARGS)
+{
+	struct bwn_softc *sc = arg1;
+	struct bwn_mac *mac;
+	char buf[128];
+	uint64_t hf = 0;
+	long v;
+	char *ep;
+	int error, started;
+
+	BWN_LOCK(sc);
+	mac = sc->sc_curmac;
+	started = mac != NULL && mac->mac_status >= BWN_MAC_STATUS_STARTED;
+	if (started)
+		hf = bwn_hf_read(mac);
+	snprintf(buf, sizeof(buf),
+	    "boardflags=0x%08x btcoex=%d altgpio=%d gmode=%d phy=%d "
+	    "hf_coex=%d hf_alt=%d",
+	    sc->sc_board_info.board_flags,
+	    !!(sc->sc_board_info.board_flags & BHND_BFL_BTCOEX),
+	    !!(sc->sc_board_info.board_flags & BHND_BFL_BTC2WIRE_ALTGPIO),
+	    mac != NULL ? mac->mac_phy.gmode : -1,
+	    mac != NULL ? mac->mac_phy.type : -1,
+	    !!(hf & BWN_HF_BT_COEXIST), !!(hf & BWN_HF_BT_COEXISTALT));
+	BWN_UNLOCK(sc);
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error || req->newptr == NULL)
+		return (error);
+	v = strtol(buf, &ep, 10);
+	if (ep == buf || *ep != '\0' || v < 0 || v > 2)
+		return (EINVAL);
+	BWN_LOCK(sc);
+	mac = sc->sc_curmac;
+	if (mac == NULL || mac->mac_status < BWN_MAC_STATUS_STARTED)
+		error = ENXIO;
+	else {
+		hf = bwn_hf_read(mac);
+		hf &= ~(BWN_HF_BT_COEXIST | BWN_HF_BT_COEXISTALT);
+		if (v == 1)
+			hf |= BWN_HF_BT_COEXIST;
+		else if (v == 2)
+			hf |= BWN_HF_BT_COEXISTALT;
+		bwn_hf_write(mac, hf);
+	}
+	BWN_UNLOCK(sc);
+	return (error);
+}
+
 static int
 bwn_sysctl_txpi(SYSCTL_HANDLER_ARGS)
 {
@@ -9519,6 +9704,7 @@ bwn_sysctl_txpi(SYSCTL_HANDLER_ARGS)
 	struct bwn_mac *mac;
 	char buf[16];
 	int error, pi, pi1, u0 = -1, u1 = -1;
+	long v0, v1;
 	char *ep;
 
 	BWN_LOCK(sc);
@@ -9534,19 +9720,22 @@ bwn_sysctl_txpi(SYSCTL_HANDLER_ARGS)
 	if (error || req->newptr == NULL)
 		return (error);
 	/* "N" sets both cores, "N/M" core 0 and core 1 */
-	pi = (int)strtol(buf, &ep, 10);
+	v0 = strtol(buf, &ep, 10);
 	if (ep == buf)
 		return (EINVAL);
 	if (*ep == '/') {
 		char *p = ep + 1;
 
-		pi1 = (int)strtol(p, &ep, 10);
+		v1 = strtol(p, &ep, 10);
 		if (ep == p)
 			return (EINVAL);
 	} else
-		pi1 = pi;
-	if (*ep != '\0')
+		v1 = v0;
+	/* -1 = back to the SPROM value; -2 is the internal read request. */
+	if (*ep != '\0' || v0 < -1 || v0 > 127 || v1 < -1 || v1 > 127)
 		return (EINVAL);
+	pi = (int)v0;
+	pi1 = (int)v1;
 	BWN_LOCK(sc);
 	/* The lock was dropped: the MAC may be gone after a failed switch. */
 	mac = sc->sc_curmac;
@@ -9672,8 +9861,12 @@ bwn_sysctl_rc(SYSCTL_HANDLER_ARGS)
 
 	sbuf_new_for_sysctl(&sb, NULL, 512, req);
 	BWN_LOCK(sc);
-	sbuf_printf(&sb, "%s pw=+%d/+%d home=%d/%d sw=%u tp=",
+	sbuf_printf(&sb, "%s pw=+%d/+%d applied=%d/%d%s%s fail=%u "
+	    "home=%d/%d sw=%u tp=",
 	    bwn_rc_enable ? "on" : "off", sc->sc_pw.want0, sc->sc_pw.want1,
+	    sc->sc_pw.applied0, sc->sc_pw.applied1,
+	    sc->sc_pw.pending ? " pending" : "",
+	    sc->sc_pw.unsup ? " unsupported" : "", sc->sc_pw.apply_fail,
 	    sc->sc_pw.home / BWN_PW_NB, sc->sc_pw.home % BWN_PW_NB,
 	    sc->sc_pw.switches);
 	for (i = 0; i < BWN_PW_LEVELS; i++)
@@ -9940,11 +10133,9 @@ bwn_tx_ampdu(struct bwn_softc *sc, struct ieee80211_node *ni, struct mbuf *m0)
 				 * back what was queued and fail the rest.
 				 */
 				bwn_dma_ampdu_unwind(dr, slot0, used0, i);
-				for (j = i + 1; j < n; j++) {
-					if_inc_counter(vap->iv_ifp,
-					    IFCOUNTER_OERRORS, 1);
+				/* tx_complete() counts the OERRORS. */
+				for (j = i + 1; j < n; j++)
 					ieee80211_tx_complete(ni, batch[j], 1);
-				}
 				mac->mac_stats.tx_ampdu_unwind++;
 				break;
 			}

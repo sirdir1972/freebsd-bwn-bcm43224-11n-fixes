@@ -3944,10 +3944,12 @@ static int bwn_nphy_tx_power_fix(struct bwn_mac *mac)
 	struct bwn_softc *sc = mac->mac_sc;
 	struct bwn_phy_n *nphy = mac->mac_phy.phy_n;
 
+	const uint32_t *table;
 	uint8_t txpi[2], bbmult, i;
 	uint16_t tmp, radio_gain, dac_gain;
 	uint16_t freq = bwn_get_centre_freq(mac);
 	uint32_t txgain;
+	int error = 0;
 	/* uint32_t gaintbl; rev3+ */
 
 	if (nphy->hang_avoid)
@@ -3968,13 +3970,12 @@ static int bwn_nphy_tx_power_fix(struct bwn_mac *mac)
 	} else {
 #define	BWN_NPHY_GET_TXPI(_name, _result)				\
 do {									\
-	int error;							\
 	error = bhnd_nvram_getvar_uint8(sc->sc_dev, (_name),		\
 	    (_result));							\
 	if (error) {							\
 		device_printf(sc->sc_dev, "NVRAM variable %s "		\
 		     "unreadable: %d\n", (_name), error);		\
-		return (error);						\
+		goto out;						\
 	}								\
 } while(0)
 
@@ -4014,8 +4015,13 @@ do {									\
 				txpi[i] = nphy->txpi.user[i];
 		if (nphy->txpi.force >= 0 && nphy->txpi.force <= 127)
 			txpi[0] = txpi[1] = nphy->txpi.force;
-		nphy->txpi.used[0] = txpi[0];
-		nphy->txpi.used[1] = txpi[1];
+	}
+
+	/* Check the table before programming either core. */
+	table = bwn_nphy_get_tx_gain_table(mac);
+	if (table == NULL) {
+		error = ENXIO;
+		goto out;
 	}
 
 	/*
@@ -4026,10 +4032,6 @@ do {									\
 	*/
 
 	for (i = 0; i < 2; i++) {
-		const uint32_t *table = bwn_nphy_get_tx_gain_table(mac);
-
-		if (!table)
-			break;
 		txgain = *(table + txpi[i]);
 
 		if (mac->mac_phy.rev >= 3)
@@ -4078,11 +4080,14 @@ do {									\
 	}
 
 	BWN_PHY_MASK(mac, BWN_NPHY_BPHY_CTL2, ~BWN_NPHY_BPHY_CTL2_LUT);
+	nphy->txpi.used[0] = txpi[0];
+	nphy->txpi.used[1] = txpi[1];
 
+out:
 	if (nphy->hang_avoid)
 		bwn_nphy_stay_in_carrier_search(mac, 0);
 
-	return (0);
+	return (error);
 }
 
 static void bwn_nphy_ipa_internal_tssi_setup(struct bwn_mac *mac)
@@ -7666,21 +7671,25 @@ bwn_nphy_set_txpi_offset(struct bwn_mac *mac, int off0, int off1)
 		return (ENXIO);
 	if (off0 < 0 || off0 > 64 || off1 < 0 || off1 > 64)
 		return (EINVAL);
-	if (off0 == nphy->txpi.offset[0] && off1 == nphy->txpi.offset[1])
+	/* The offsets only act on the fixed gain index (no HW TPC). */
+	if (mac->mac_phy.rev < 3 || nphy->txpwrctrl)
+		return (EOPNOTSUPP);
+	if (off0 == nphy->txpi.offset[0] && off1 == nphy->txpi.offset[1] &&
+	    mac->mac_status >= BWN_MAC_STATUS_INITED)
 		return (0);
 	old0 = nphy->txpi.offset[0];
 	old1 = nphy->txpi.offset[1];
 	nphy->txpi.offset[0] = off0;
 	nphy->txpi.offset[1] = off1;
-	if (mac->mac_phy.rev >= 3 && !nphy->txpwrctrl &&
-	    mac->mac_status >= BWN_MAC_STATUS_INITED) {
-		bwn_mac_suspend(mac);
-		error = bwn_nphy_tx_power_fix(mac);
-		bwn_mac_enable(mac);
-		if (error) {
-			nphy->txpi.offset[0] = old0;
-			nphy->txpi.offset[1] = old1;
-		}
+	/* Not initialized: kept for the next core init, not on air yet. */
+	if (mac->mac_status < BWN_MAC_STATUS_INITED)
+		return (EAGAIN);
+	bwn_mac_suspend(mac);
+	error = bwn_nphy_tx_power_fix(mac);
+	bwn_mac_enable(mac);
+	if (error) {
+		nphy->txpi.offset[0] = old0;
+		nphy->txpi.offset[1] = old1;
 	}
 	return (error);
 }

@@ -142,7 +142,7 @@
  	struct task			mac_intrtask;
  	struct task			mac_hwreset;
  	struct task			mac_txpower;
-@@ -1012,6 +1083,35 @@
+@@ -1012,6 +1083,36 @@
  	BWN_QUIRK_NODMA			= (1<<1),
  };
  
@@ -170,6 +170,7 @@
 +	int			applied0, applied1; /* programmed, -1 = unknown */
 +	u_int			switches;
 +	u_int			apply_fail;
++	int			unsup;	/* PHY can't apply offsets */
 +	int			tp[BWN_PW_LEVELS];
 +	int			valid[BWN_PW_LEVELS];
 +	int			prob[BWN_PW_LEVELS][BWN_RC_MAXRATES];
@@ -178,7 +179,7 @@
  struct bwn_softc {
  	device_t			sc_dev;
  	struct bhnd_board_info		sc_board_info;
-@@ -1056,6 +1156,24 @@
+@@ -1056,6 +1157,24 @@
  
  	int				sc_rx_rate;
  	int				sc_tx_rate;
@@ -203,7 +204,7 @@
  
  	int				sc_led_blinking;
  	int				sc_led_ticks;
-@@ -1105,6 +1223,8 @@
+@@ -1105,6 +1224,8 @@
  {
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
  
@@ -212,7 +213,7 @@
  	return !! (IEEE80211_IS_CHAN_HT40(ic->ic_curchan));
  }
  
-@@ -1113,7 +1233,11 @@
+@@ -1113,7 +1234,11 @@
  {
  
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
@@ -225,7 +226,7 @@
  	return ic->ic_curchan->ic_freq;
  }
  
-@@ -1121,7 +1245,10 @@
+@@ -1121,7 +1246,10 @@
  bwn_get_chan_centre_freq(struct bwn_mac *mac, struct ieee80211_channel *chan)
  {
  
@@ -237,7 +238,7 @@
  	return chan->ic_freq;
  }
  
-@@ -1174,4 +1301,14 @@
+@@ -1174,4 +1302,14 @@
  	return c->ic_maxpower / 2;
  }
  

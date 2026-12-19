@@ -1107,6 +1107,7 @@ struct bwn_pw {
 	int			applied0, applied1; /* programmed, -1 = unknown */
 	u_int			switches;
 	u_int			apply_fail;
+	int			unsup;	/* PHY can't apply offsets */
 	int			tp[BWN_PW_LEVELS];
 	int			valid[BWN_PW_LEVELS];
 	int			prob[BWN_PW_LEVELS][BWN_RC_MAXRATES];

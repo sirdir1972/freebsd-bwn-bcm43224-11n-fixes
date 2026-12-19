@@ -215,6 +215,28 @@ used as the reference.
     search task used the N-PHY state that `bwn_phy_detach()` frees), and the
     BAR and power search tasks are not queued again once the device is going
     away. Tested by unloading the module five times during an iperf3 upload.
+24. **Follow-up review fixes.** `bwn_raw_xmit()` freed a frame that
+    `bwn_tx_isfull()` had already put back on the send queue (a full ring
+    while sending a BAR or management frame left a freed mbuf queued; also
+    in stock FreeBSD). Frames held back on the software queue and queued
+    BARs are now completed (callbacks, node references) on stop and on vap
+    delete. On RX, when no new buffer can be allocated, the continuation
+    slots of a split frame are skipped as well. Builds without
+    `BWN_GPL_PHY` (the N-PHY knobs then report `EOPNOTSUPP`). Power search:
+    offsets that are only stored (core not initialized) or have no effect
+    (HW power control, PHY rev < 3) are not counted as applied, the gain
+    table is checked before any core is programmed, samples from intervals
+    with a pending or failed change are dropped, and `dev.bwn.0.rc` shows
+    requested and applied offsets, pending and failures. Failed A-MPDU
+    subframes are counted once. Tested: five unloads during iperf3.
+25. **Bluetooth coexistence (debug).** `dev.bwn.0.btcoex` shows the board
+    flags and whether the firmware's coexistence flag is set, and switches it
+    at run time (0 off, 1 on, 2 alternate GPIO). On this MacBook Air the
+    SPROM has BTCOEX; the driver sets the flag on 2.4 GHz only (as b43).
+    With Bluetooth audio on 2.4 GHz, the iperf3 download measured
+    14.3 Mbit/s with the flag and about 1 Mbit/s without it. Bluetooth
+    audio on 2.4 GHz still breaks up; use 5 GHz for WLAN when using
+    Bluetooth audio.
 
 ## Roaming between access points (wpa_supplicant)
 

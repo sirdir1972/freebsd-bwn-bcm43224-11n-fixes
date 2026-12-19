@@ -233,10 +233,12 @@ used as the reference.
     flags and whether the firmware's coexistence flag is set, and switches it
     at run time (0 off, 1 on, 2 alternate GPIO). On this MacBook Air the
     SPROM has BTCOEX; the driver sets the flag on 2.4 GHz only (as b43).
-    With Bluetooth audio on 2.4 GHz, the iperf3 download measured
-    14.3 Mbit/s with the flag and about 1 Mbit/s without it. Bluetooth
-    audio on 2.4 GHz still breaks up; use 5 GHz for WLAN when using
-    Bluetooth audio.
+    With an A2DP link to a speaker open on 2.4 GHz (audio stream running,
+    but the player had stopped, so possibly silence), the iperf3 download
+    measured 14.3 Mbit/s with the flag and about 1 Mbit/s without it
+    (45 s each). With music playing and the flag on, Bluetooth audio on
+    2.4 GHz was unusable; on 5 GHz it was fine. Use 5 GHz for WLAN when
+    using Bluetooth audio.
 
 ## Roaming between access points (wpa_supplicant)
 

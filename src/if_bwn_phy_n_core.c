@@ -3930,11 +3930,6 @@ static int bwn_nphy_centre_chan(struct bwn_mac *mac, struct ieee80211_channel *c
 	return ((f - 2407) / 5);
 }
 
-static int bwn_nphy_txpi_force = -1;
-static int bwn_nphy_txpi_user = -1;	/* dev.bwn.0.txpi, runtime override */
-static int bwn_nphy_txpi_user1 = -1;	/* core 1 ("N/M") */
-static int bwn_nphy_txpi_offset[2];	/* TX power search (if_bwn.c) */
-static int bwn_nphy_txpi_used[2] = { -1, -1 };
 /* hw.bwn.nphy_txcal_fixes: brcmsmac-correct TX IQ/LO cal (busy wait, 96->80,
  * radio restore). Default 0: the cal still measures noise on this card. */
 static int bwn_nphy_txcal_fixes(void)
@@ -4013,15 +4008,14 @@ do {									\
 		if (ov >= 0 && ov <= 127)
 			txpi[0] = txpi[1] = ov;
 		for (i = 0; i < 2; i++)
-			txpi[i] = MIN(127, txpi[i] + bwn_nphy_txpi_offset[i]);
-		if (bwn_nphy_txpi_user >= 0 && bwn_nphy_txpi_user <= 127)
-			txpi[0] = bwn_nphy_txpi_user;
-		if (bwn_nphy_txpi_user1 >= 0 && bwn_nphy_txpi_user1 <= 127)
-			txpi[1] = bwn_nphy_txpi_user1;
-		if (bwn_nphy_txpi_force >= 0 && bwn_nphy_txpi_force <= 127)
-			txpi[0] = txpi[1] = bwn_nphy_txpi_force;
-		bwn_nphy_txpi_used[0] = txpi[0];
-		bwn_nphy_txpi_used[1] = txpi[1];
+			txpi[i] = MIN(127, txpi[i] + nphy->txpi.offset[i]);
+		for (i = 0; i < 2; i++)
+			if (nphy->txpi.user[i] >= 0 && nphy->txpi.user[i] <= 127)
+				txpi[i] = nphy->txpi.user[i];
+		if (nphy->txpi.force >= 0 && nphy->txpi.force <= 127)
+			txpi[0] = txpi[1] = nphy->txpi.force;
+		nphy->txpi.used[0] = txpi[0];
+		nphy->txpi.used[1] = txpi[1];
 	}
 
 	/*
@@ -7232,6 +7226,9 @@ bwn_nphy_op_allocate(struct bwn_mac *mac)
 	if (!nphy)
 		return -ENOMEM;
 
+	nphy->txpi.force = -1;
+	nphy->txpi.user[0] = nphy->txpi.user[1] = -1;
+	nphy->txpi.used[0] = nphy->txpi.used[1] = -1;
 	mac->mac_phy.phy_n = nphy;
 
 	return 0;
@@ -7243,9 +7240,12 @@ bwn_nphy_op_prepare_structs(struct bwn_mac *mac)
 	struct bwn_softc *sc = mac->mac_sc;
 	struct bwn_phy *phy = &mac->mac_phy;
 	struct bwn_phy_n *nphy = phy->phy_n;
+	struct bwn_nphy_txpi_state txpi;
 	int error;
 
+	txpi = nphy->txpi;
 	memset(nphy, 0, sizeof(*nphy));
+	nphy->txpi = txpi;
 
 	nphy->hang_avoid = (phy->rev == 3 || phy->rev == 4);
 	if ((bwn_nphy_chanfix() & 1) && phy->rev >= 3 && phy->rev < 7) {
@@ -7574,7 +7574,7 @@ bwn_nphy_perical(struct bwn_mac *mac, int rxtype, int *rxerr)
 	calpi = -1;
 	TUNABLE_INT_FETCH("hw.bwn.nphy_txcal_pi", &calpi);
 	if (calpi >= 0 && calpi <= 127 && !tpc) {
-		bwn_nphy_txpi_force = calpi;
+		nphy->txpi.force = calpi;
 		bwn_nphy_tx_power_fix(mac);
 	}
 	target = bwn_nphy_get_tx_gains(mac);
@@ -7583,8 +7583,8 @@ bwn_nphy_perical(struct bwn_mac *mac, int rxtype, int *rxerr)
 		*rxerr = bwn_nphy_cal_rx_iq(mac, target, rxtype, false);
 		bwn_nphy_save_cal(mac);
 	}
-	if (bwn_nphy_txpi_force >= 0) {
-		bwn_nphy_txpi_force = -1;
+	if (nphy->txpi.force >= 0) {
+		nphy->txpi.force = -1;
 		bwn_nphy_tx_power_fix(mac);
 	}
 	bwn_nphy_tx_pwr_ctrl_coef_setup(mac);
@@ -7606,20 +7606,22 @@ bwn_nphy_set_txpi(struct bwn_mac *mac, int pi, int pi1, int *used0,
 	struct bwn_phy_n *nphy = mac->mac_phy.phy_n;
 	int error = 0;
 
+	if (nphy == NULL)
+		return (ENXIO);
 	if (pi != -2) {
 		if (pi < -1 || pi > 127 || pi1 < -1 || pi1 > 127)
 			return (EINVAL);
-		bwn_nphy_txpi_user = pi;
-		bwn_nphy_txpi_user1 = pi1;
-		if (mac->mac_phy.rev >= 3 && nphy != NULL && !nphy->txpwrctrl &&
+		nphy->txpi.user[0] = pi;
+		nphy->txpi.user[1] = pi1;
+		if (mac->mac_phy.rev >= 3 && !nphy->txpwrctrl &&
 		    mac->mac_status >= BWN_MAC_STATUS_INITED) {
 			bwn_mac_suspend(mac);
 			error = bwn_nphy_tx_power_fix(mac);
 			bwn_mac_enable(mac);
 		}
 	}
-	*used0 = bwn_nphy_txpi_used[0];
-	*used1 = bwn_nphy_txpi_used[1];
+	*used0 = nphy->txpi.used[0];
+	*used1 = nphy->txpi.used[1];
 	return (error);
 }
 
@@ -7648,24 +7650,37 @@ bwn_nphy_rxiq_access(struct bwn_mac *mac, int write, int16_t *v)
 
 int bwn_nphy_set_txpi_offset(struct bwn_mac *, int, int);
 
-/* Lower the TX power of core 0/1 by off0/off1 gain index steps (~0.5 dB). */
+/*
+ * Lower the TX power of core 0/1 by off0/off1 gain index steps (~0.5 dB).
+ * Returns 0 once the offsets are programmed, or stored for the next core
+ * init if the radio is not initialized; on an error the previous offsets
+ * are kept, so the same request is retried rather than skipped.
+ */
 int
 bwn_nphy_set_txpi_offset(struct bwn_mac *mac, int off0, int off1)
 {
 	struct bwn_phy_n *nphy = mac->mac_phy.phy_n;
-	int error = 0;
+	int error = 0, old0, old1;
 
+	if (nphy == NULL)
+		return (ENXIO);
 	if (off0 < 0 || off0 > 64 || off1 < 0 || off1 > 64)
 		return (EINVAL);
-	if (off0 == bwn_nphy_txpi_offset[0] && off1 == bwn_nphy_txpi_offset[1])
+	if (off0 == nphy->txpi.offset[0] && off1 == nphy->txpi.offset[1])
 		return (0);
-	bwn_nphy_txpi_offset[0] = off0;
-	bwn_nphy_txpi_offset[1] = off1;
-	if (mac->mac_phy.rev >= 3 && nphy != NULL && !nphy->txpwrctrl &&
+	old0 = nphy->txpi.offset[0];
+	old1 = nphy->txpi.offset[1];
+	nphy->txpi.offset[0] = off0;
+	nphy->txpi.offset[1] = off1;
+	if (mac->mac_phy.rev >= 3 && !nphy->txpwrctrl &&
 	    mac->mac_status >= BWN_MAC_STATUS_INITED) {
 		bwn_mac_suspend(mac);
 		error = bwn_nphy_tx_power_fix(mac);
 		bwn_mac_enable(mac);
+		if (error) {
+			nphy->txpi.offset[0] = old0;
+			nphy->txpi.offset[1] = old1;
+		}
 	}
 	return (error);
 }

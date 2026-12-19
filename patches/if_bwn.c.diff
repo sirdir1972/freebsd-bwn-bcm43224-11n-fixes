@@ -8,10 +8,24 @@
  #include <sys/gpio.h>
  #include <sys/malloc.h>
  #include <sys/module.h>
-@@ -112,8 +113,168 @@
+@@ -109,11 +110,188 @@
+     "Broadcom debugging printfs");
+ #endif
+ 
++int	bwn_verbose = 0;
++SYSCTL_INT(_hw_bwn, OID_AUTO, verbose, CTLFLAG_RWTUN, &bwn_verbose, 0,
++    "print diagnostic messages (board, SPROM, PLL, calibration)");
  static int	bwn_bfp = 0;		/* use "Bad Frames Preemption" */
  SYSCTL_INT(_hw_bwn, OID_AUTO, bfp, CTLFLAG_RW, &bwn_bfp, 0,
      "uses Bad Frames Preemption");
++/* RX error messages: at most 5 per second (bad-FCS mode can flood). */
++static struct timeval bwn_rxlog_last;
++static int bwn_rxlog_pps;
++#define	BWN_RXLOG(sc, ...) do {						\
++	if (ppsratecheck(&bwn_rxlog_last, &bwn_rxlog_pps, 5))		\
++		device_printf((sc)->sc_dev, __VA_ARGS__);		\
++} while (0)
++
 +static int	bwn_rxfer = 0;		/* pass bad-FCS frames to count per-rate FER */
 +static int	bwn_rxfer_me = 0;	/* count only frames addressed to us */
 +SYSCTL_INT(_hw_bwn, OID_AUTO, rxfer_me, CTLFLAG_RWTUN, &bwn_rxfer_me, 0,
@@ -20,6 +34,7 @@
 +    "count per-rate RX frame error rate (passes bad-FCS frames, then drops them)");
 +static int	bwn_sysctl_rxfer(SYSCTL_HANDLER_ARGS);
 +static int	bwn_sysctl_gpio(SYSCTL_HANDLER_ARGS);
++static int	bwn_sysctl_rxiq(SYSCTL_HANDLER_ARGS);
 +static int	bwn_sysctl_gpio_oe(SYSCTL_HANDLER_ARGS);
 +static int	bwn_rc_enable = 1;	/* driver throughput-based rate control */
 +SYSCTL_INT(_hw_bwn, OID_AUTO, rc, CTLFLAG_RWTUN, &bwn_rc_enable, 0,
@@ -67,6 +82,7 @@
 +int	bwn_nphy_perical(struct bwn_mac *, int, int *);
 +int	bwn_nphy_set_txpi(struct bwn_mac *, int, int, int *, int *);
 +int	bwn_nphy_set_txpi_offset(struct bwn_mac *, int, int);
++int	bwn_nphy_rxiq_access(struct bwn_mac *, int, int16_t *);
 +#endif
 +static void	bwn_percal_run(struct bwn_mac *, const char *);
 +static void	bwn_percal_check(struct bwn_mac *, int);
@@ -84,6 +100,10 @@
 +static int	bwn_pwstep = 10;
 +SYSCTL_INT(_hw_bwn, OID_AUTO, pwstep, CTLFLAG_RWTUN, &bwn_pwstep, 0,
 +    "TX power search: gain index steps between levels (~0.5 dB each)");
++static int	bwn_ampdu_preload = 16000;
++SYSCTL_INT(_hw_bwn, OID_AUTO, ampdu_preload, CTLFLAG_RWTUN,
++    &bwn_ampdu_preload, 0, "A-MPDU: bytes the ucode preloads into the TX "
++    "FIFO before it starts an aggregate (brcmsmac PreloadSize); 0 = off");
 +static int	bwn_ampdu_maxsmall = 4;
 +SYSCTL_INT(_hw_bwn, OID_AUTO, ampdu_maxsmall, CTLFLAG_RWTUN,
 +    &bwn_ampdu_maxsmall, 0, "A-MPDU: at most this many MPDUs when they "
@@ -178,7 +198,7 @@
      "turns on Bluetooth Coexistence");
  static int	bwn_hwpctl = 0;
  SYSCTL_INT(_hw_bwn, OID_AUTO, hwpctl, CTLFLAG_RW, &bwn_hwpctl, 0,
-@@ -141,6 +302,8 @@
+@@ -141,6 +319,8 @@
  static int	bwn_setup_channels(struct bwn_mac *, int, int);
  static void	bwn_shm_ctlword(struct bwn_mac *, uint16_t,
  		    uint16_t);
@@ -187,7 +207,7 @@
  static void	bwn_addchannels(struct ieee80211_channel [], int, int *,
  		    const struct bwn_channelinfo *, const uint8_t []);
  static int	bwn_raw_xmit(struct ieee80211_node *, struct mbuf *,
-@@ -249,6 +412,8 @@
+@@ -249,6 +429,8 @@
  static void	bwn_dma_setup(struct bwn_dma_ring *);
  static void	bwn_dma_free_ringmemory(struct bwn_dma_ring *);
  static void	bwn_dma_cleanup(struct bwn_dma_ring *);
@@ -196,7 +216,16 @@
  static void	bwn_dma_free_descbufs(struct bwn_dma_ring *);
  static int	bwn_dma_tx_reset(struct bwn_mac *, uint16_t, int);
  static void	bwn_dma_rx(struct bwn_dma_ring *);
-@@ -334,6 +499,8 @@
+@@ -259,7 +441,7 @@
+ static void	bwn_dma_ring_addr(void *, bus_dma_segment_t *, int, int);
+ static int	bwn_dma_freeslot(struct bwn_dma_ring *);
+ static int	bwn_dma_nextslot(struct bwn_dma_ring *, int);
+-static void	bwn_dma_rxeof(struct bwn_dma_ring *, int *);
++static void	bwn_dma_rxeof(struct bwn_dma_ring *, int *, int);
+ static int	bwn_dma_newbuf(struct bwn_dma_ring *,
+ 		    struct bwn_dmadesc_generic *, struct bwn_dmadesc_meta *,
+ 		    int);
+@@ -334,6 +516,8 @@
  		    uint16_t);
  static void	bwn_plcp_genhdr(struct bwn_plcp4 *, const uint16_t,
  		    const uint8_t);
@@ -205,11 +234,10 @@
  static uint8_t	bwn_antenna_sanitize(struct bwn_mac *, uint8_t);
  static uint8_t	bwn_get_fbrate(uint8_t);
  static void	bwn_txpwr(void *, int);
-@@ -480,6 +647,28 @@
- 	[96]	= { 9, 4 },
+@@ -481,6 +665,28 @@
  	[108]	= { 7, 3 }
  };
-+
+ 
 +/*
 + * LED timing is indexed by the legacy half-Mbit/s rate value.  Map HT MCS
 + * rates to the closest supported legacy timing entry before using the table.
@@ -231,14 +259,15 @@
 +		return (0);
 +	return (rate);
 +}
- 
++
  static const uint16_t bwn_wme_shm_offsets[] = {
  	[0] = BWN_WME_BESTEFFORT,
-@@ -569,6 +758,16 @@
+ 	[1] = BWN_WME_BACKGROUND,
+@@ -569,6 +775,16 @@
  		device_printf(sc->sc_dev, "couldn't read board info\n");
  		return (error);
  	}
-+	device_printf(sc->sc_dev,
++	BWN_VPRINTF(sc,
 +	    "board diag: vendor=%#x type=%#x rev=%#x devid=%#x "
 +	    "flags=%#x flags2=%#x sromrev=%u\n",
 +	    (unsigned)sc->sc_board_info.board_vendor,
@@ -251,7 +280,7 @@
  
  	/* Allocate our D11 register block and PMU state */
  	sc->sc_mem_rid = 0;
-@@ -772,8 +971,24 @@
+@@ -772,8 +988,24 @@
  #endif
  		| IEEE80211_C_TXPMGT		/* capable of txpow mgt */
  		;
@@ -276,7 +305,7 @@
  
  	/* Determine the NVRAM variable containing our MAC address */
  	core_unit = bhnd_get_core_unit(sc->sc_dev);
-@@ -809,6 +1024,7 @@
+@@ -809,6 +1041,7 @@
  	ieee80211_ifattach(ic);
  
  	/* override default methods */
@@ -284,7 +313,7 @@
  	ic->ic_raw_xmit = bwn_raw_xmit;
  	ic->ic_updateslot = bwn_updateslot;
  	ic->ic_update_promisc = bwn_update_promisc;
-@@ -863,6 +1079,15 @@
+@@ -863,6 +1096,15 @@
  		bwn_phy_detach(mac);
  		ieee80211_draintask(ic, &mac->mac_hwreset);
  		ieee80211_draintask(ic, &mac->mac_txpower);
@@ -300,7 +329,7 @@
  		ieee80211_ifdetach(ic);
  	}
  	taskqueue_drain(sc->sc_tq, &mac->mac_intrtask);
-@@ -965,6 +1190,7 @@
+@@ -965,6 +1207,7 @@
  	}
  	error = mbufq_enqueue(&sc->sc_snd, m);
  	if (error) {
@@ -308,7 +337,7 @@
  		BWN_UNLOCK(sc);
  		return (error);
  	}
-@@ -977,9 +1203,7 @@
+@@ -977,9 +1220,7 @@
  bwn_start(struct bwn_softc *sc)
  {
  	struct bwn_mac *mac = sc->sc_curmac;
@@ -318,7 +347,7 @@
  	struct mbuf *m;
  
  	BWN_ASSERT_LOCKED(sc);
-@@ -988,7 +1212,25 @@
+@@ -988,7 +1229,25 @@
  	    mac->mac_status < BWN_MAC_STATUS_STARTED)
  		return;
  
@@ -345,7 +374,7 @@
  		if (bwn_tx_isfull(sc, m))
  			break;
  		ni = (struct ieee80211_node *) m->m_pkthdr.rcvif;
-@@ -998,19 +1240,22 @@
+@@ -998,19 +1257,22 @@
  			counter_u64_add(sc->sc_ic.ic_oerrors, 1);
  			continue;
  		}
@@ -359,8 +388,6 @@
 -				m_freem(m);
 -				continue;
 -			}
--		}
--		wh = NULL;	/* Catch any invalid use */
 +		if (bwn_tx_prep(sc, ni, m) != 0) {
 +			mac->mac_stats.tx_crypto_fail++;
 +			if_inc_counter(ni->ni_vap->iv_ifp,
@@ -374,13 +401,14 @@
 +			bwn_tx_ampdu(sc, ni, m);
 +			sc->sc_watchdog_timer = 5;
 +			continue;
-+		}
+ 		}
+-		wh = NULL;	/* Catch any invalid use */
  		if (bwn_tx_start(sc, ni, m) != 0) {
 +			mac->mac_stats.tx_start_fail++;
  			if (ni != NULL) {
  				if_inc_counter(ni->ni_vap->iv_ifp,
  				    IFCOUNTER_OERRORS, 1);
-@@ -1099,6 +1344,7 @@
+@@ -1099,6 +1361,7 @@
  
  	error = bwn_set_txhdr(mac, ni, m, &txhdr, BWN_PIO_COOKIE(tq, tp));
  	if (error) {
@@ -388,12 +416,10 @@
  		device_printf(sc->sc_dev, "tx fail\n");
  		return (error);
  	}
-@@ -1145,6 +1391,28 @@
- 	}
- 
+@@ -1147,6 +1410,28 @@
  	return (0);
-+}
-+
+ }
+ 
 +/*
 + * Defensive: an mbuf with an out-of-range WME access category (seen as
 + * ether_vtag >= 4 during reset churn) made bwn_*_select() return NULL and
@@ -414,10 +440,12 @@
 +		    where, prio, (uintmax_t)mac->mac_stats.tx_bad_ac);
 +	}
 +	return (WME_AC_BE);
- }
- 
++}
++
  static struct bwn_pio_txqueue *
-@@ -1154,6 +1422,8 @@
+ bwn_pio_select(struct bwn_mac *mac, uint8_t prio)
+ {
+@@ -1154,6 +1439,8 @@
  	if ((mac->mac_flags & BWN_MAC_FLAG_WME) == 0)
  		return (&mac->mac_method.pio.wme[WME_AC_BE]);
  
@@ -426,7 +454,7 @@
  	switch (prio) {
  	case 0:
  		return (&mac->mac_method.pio.wme[WME_AC_BE]);
-@@ -1182,6 +1452,8 @@
+@@ -1182,6 +1469,8 @@
  	struct mbuf *m;
  	uint8_t *txhdr_cache = (uint8_t *)dr->dr_txhdr_cache;
  	int error, slot, backup[2] = { dr->dr_curslot, dr->dr_usedslot };
@@ -435,7 +463,7 @@
  
  	BWN_ASSERT_LOCKED(sc);
  	KASSERT(!dr->dr_stop, ("%s:%d: fail", __func__, __LINE__));
-@@ -1191,22 +1463,27 @@
+@@ -1191,22 +1480,27 @@
  	m = *mp;
  	slot = bwn_dma_getslot(dr);
  	dr->getdesc(dr, slot, &desc, &mt);
@@ -464,7 +492,7 @@
  	bus_dmamap_sync(dr->dr_txring_dtag, mt->mt_dmap,
  	    BUS_DMASYNC_PREWRITE);
  	dr->setdesc(dr, desc, mt->mt_paddr, BWN_HDRSIZE(mac), 1, 0, 0);
-@@ -1219,10 +1496,15 @@
+@@ -1219,10 +1513,15 @@
  	    mt->mt_islast == 1, ("%s:%d: fail", __func__, __LINE__));
  	mt->mt_m = m;
  	mt->mt_ni = ni;
@@ -480,7 +508,7 @@
  		device_printf(sc->sc_dev, "%s: can't load TX buffer (1) %d\n",
  		    __func__, error);
  		goto fail;
-@@ -1232,6 +1514,7 @@
+@@ -1232,6 +1531,7 @@
  
  		m_new = m_defrag(m, M_NOWAIT);
  		if (m_new == NULL) {
@@ -488,7 +516,7 @@
  			device_printf(sc->sc_dev,
  			    "%s: can't defrag TX buffer\n",
  			    __func__);
-@@ -1244,6 +1527,7 @@
+@@ -1244,6 +1544,7 @@
  		error = bus_dmamap_load_mbuf(dma->txbuf_dtag, mt->mt_dmap,
  		    m, bwn_dma_buf_addr, &mt->mt_paddr, BUS_DMA_NOWAIT);
  		if (error) {
@@ -496,7 +524,7 @@
  			device_printf(sc->sc_dev,
  			    "%s: can't load TX buffer (2) %d\n",
  			    __func__, error);
-@@ -1257,9 +1541,23 @@
+@@ -1257,9 +1558,23 @@
  
  	/* XXX send after DTIM */
  
@@ -520,7 +548,7 @@
  	dr->dr_curslot = backup[0];
  	dr->dr_usedslot = backup[1];
  	return (error);
-@@ -1360,7 +1658,9 @@
+@@ -1360,7 +1675,9 @@
  	    sc->sc_board_info.board_devid != PCI_DEVID_BCM4318_D11DUAL &&
  	    sc->sc_board_info.board_devid != PCI_DEVID_BCM4306_D11DUAL &&
  	    sc->sc_board_info.board_devid != PCI_DEVID_BCM4321_D11N &&
@@ -531,7 +559,7 @@
  		have_a = have_bg = 0;
  		if (mac->mac_phy.type == BWN_PHYTYPE_A)
  			have_a = 1;
-@@ -1511,9 +1811,12 @@
+@@ -1511,9 +1828,12 @@
  	if (g_mode)
  		ioctl |= BWN_IOCTL_SUPPORT_G;
  
@@ -547,7 +575,7 @@
  
  	if ((error = bhnd_reset_hw(sc->sc_dev, ioctl, ioctl))) {
  		device_printf(sc->sc_dev, "core reset failed: %d", error);
-@@ -1663,36 +1966,69 @@
+@@ -1663,35 +1983,68 @@
  	return (ENODEV);
  }
  
@@ -566,13 +594,13 @@
  	struct bwn_softc *sc = mac->mac_sc;
 -	struct ieee80211com *ic = &sc->sc_ic;
  	uint8_t bands[IEEE80211_MODE_BYTES];
--
--	memset(ic->ic_channels, 0, sizeof(ic->ic_channels));
--	ic->ic_nchans = 0;
 +	int isn = (mac->mac_phy.type == BWN_PHYTYPE_N &&
 +	    (sc->sc_board_info.board_devid == PCI_DEVID_BCM43224_D11N ||
 +	     sc->sc_board_info.board_devid == PCI_DEVID_BCM43224_D11N_ID_VEN1));
  
+-	memset(ic->ic_channels, 0, sizeof(ic->ic_channels));
+-	ic->ic_nchans = 0;
+-
 -	DPRINTF(sc, BWN_DEBUG_EEPROM, "%s: called; bg=%d, a=%d\n",
 -	    __func__,
 -	    have_bg,
@@ -602,7 +630,7 @@
 +		    bands);
  	}
 +}
- 
++
 +static void
 +bwn_getradiocaps(struct ieee80211com *ic, int maxchans, int *nchans,
 +    struct ieee80211_channel chans[])
@@ -629,15 +657,13 @@
 +	    __func__, have_bg, have_a);
 +	bwn_fill_channels(mac, have_bg, have_a, ic->ic_channels,
 +	    IEEE80211_CHAN_MAX, &ic->ic_nchans);
-+
+ 
  	mac->mac_phy.supports_2ghz = have_bg;
  	mac->mac_phy.supports_5ghz = have_a;
- 
-@@ -1815,6 +2151,28 @@
- 
+@@ -1816,6 +2169,28 @@
  		error = ieee80211_add_channel(chans, maxchans, nchans,
  		    hc->ieee, hc->freq, hc->maxTxPow, 0, bands);
-+	}
+ 	}
 +
 +	/* HT40 pairs (lower channel of each 40 MHz pair) */
 +	if (bwn_ht40 && isset(bands, IEEE80211_MODE_11NA)) {
@@ -655,14 +681,15 @@
 +			error = ieee80211_add_channel_ht40(chans, maxchans,
 +			    nchans, ht40lo[i], ci->channels[j].maxTxPow,
 +			    IEEE80211_CHAN_A);
-+			if (error != 0 && error != ENOBUFS)
++			if (error != 0 && error != ENOBUFS && bwn_verbose)
 +				printf("bwn: HT40 pair %u not added: %d\n",
 +				    ht40lo[i], error);
 +		}
- 	}
++	}
  }
  
-@@ -1968,8 +2326,10 @@
+ static int
+@@ -1968,8 +2343,10 @@
  		goto fail;
  	bwn_mac_suspend(mac);
  	bwn_set_txretry(mac, BWN_RETRY_SHORT, BWN_RETRY_LONG);
@@ -674,13 +701,13 @@
  		bwn_switch_channel(mac, chan);
  
  	/* TX power level */
-@@ -2044,7 +2404,19 @@
+@@ -2044,6 +2421,18 @@
  bwn_vap_delete(struct ieee80211vap *vap)
  {
  	struct bwn_vap *bvp = BWN_VAP(vap);
 +	struct bwn_softc *sc = vap->iv_ic->ic_softc;
 +	struct bwn_mac *mac;
- 
++
 +	/*
 +	 * Frames still sitting in the TX rings hold node references of this
 +	 * vap.  Drop them now; freeing them after ieee80211_vap_detach()
@@ -690,11 +717,10 @@
 +	TAILQ_FOREACH(mac, &sc->sc_maclist, mac_list)
 +		bwn_dma_drop_noderefs(mac);
 +	BWN_UNLOCK(sc);
-+
+ 
  	ieee80211_ratectl_deinit(vap);
  	ieee80211_vap_detach(vap);
- 	free(bvp, M_80211_VAP);
-@@ -2223,10 +2595,14 @@
+@@ -2223,10 +2612,14 @@
  	mac->mac_phy.hwpctl = (bwn_hwpctl) ? 1 : 0;
  	BWN_GETTIME(mac->mac_phy.nexttime);
  	mac->mac_phy.txerrors = BWN_TXERROR_MAX;
@@ -709,7 +735,7 @@
  	mac->mac_intr_mask = BWN_INTR_MASKTEMPLATE;
  #ifdef BWN_DEBUG
  	if (sc->sc_debug & BWN_DEBUG_XMIT)
-@@ -2418,6 +2794,9 @@
+@@ -2418,6 +2811,9 @@
  	error = bwn_fw_loadinitvals(mac);
  	if (error)
  		return (error);
@@ -719,7 +745,30 @@
  
  	phy->switch_analog(mac, 1);
  	error = bwn_phy_init(mac);
-@@ -3255,6 +3634,43 @@
+@@ -2863,20 +3259,18 @@
+ 			switch (mac->mac_fw.fw_hdr_format) {
+ 			case BWN_FW_HDR_351:
+ 			case BWN_FW_HDR_410:
+-				dr->dr_rx_bufsize =
+-				    BWN_DMA0_RX_BUFFERSIZE_FW351;
+ 				dr->dr_frameoffset =
+ 				    BWN_DMA0_RX_FRAMEOFFSET_FW351;
+ 				break;
+ 			case BWN_FW_HDR_598:
+-				dr->dr_rx_bufsize =
+-				    BWN_DMA0_RX_BUFFERSIZE_FW598;
+ 				dr->dr_frameoffset =
+ 				    BWN_DMA0_RX_FRAMEOFFSET_FW598;
+ 				break;
+ 			}
+ 		} else
+ 			KASSERT(0 == 1, ("%s:%d: fail", __func__, __LINE__));
++		/* What bwn_dma_newbuf() programs into each RX descriptor. */
++		dr->dr_rx_bufsize = MCLBYTES - sizeof(struct bwn_rxhdr4);
+ 	}
+ 
+ 	error = bwn_dma_allocringmemory(dr);
+@@ -3255,6 +3649,43 @@
  }
  
  static void
@@ -754,7 +803,7 @@
 +		n++;
 +	}
 +	if (n > 0)
-+		device_printf(mac->mac_sc->sc_dev,
++		BWN_VPRINTF(mac->mac_sc,
 +		    "TX ring %d: dropped %d pending frames after reset\n",
 +		    dr->dr_index, n);
 +}
@@ -763,7 +812,7 @@
  bwn_dma_setup(struct bwn_dma_ring *dr)
  {
  	struct bwn_mac			*mac;
-@@ -3274,7 +3690,16 @@
+@@ -3274,7 +3705,16 @@
  	addrext = ((paddr & dt->addrext_mask) >> dma->addrext_shift);
  
  	if (dr->dr_tx) {
@@ -780,7 +829,36 @@
  
  		if (dr->dr_type == BHND_DMA_ADDR_64BIT) {
  			value = BWN_DMA64_TXENABLE;
-@@ -3487,6 +3912,34 @@
+@@ -3336,14 +3776,27 @@
+ static void
+ bwn_dma_cleanup(struct bwn_dma_ring *dr)
+ {
++	int error;
+ 
+ 	if (dr->dr_tx) {
+-		bwn_dma_tx_reset(dr->dr_mac, dr->dr_base, dr->dr_type);
++		error = bwn_dma_tx_reset(dr->dr_mac, dr->dr_base, dr->dr_type);
+ 		if (dr->dr_type == BHND_DMA_ADDR_64BIT) {
+ 			BWN_DMA_WRITE(dr, BWN_DMA64_TXRINGLO, 0);
+ 			BWN_DMA_WRITE(dr, BWN_DMA64_TXRINGHI, 0);
+ 		} else
+ 			BWN_DMA_WRITE(dr, BWN_DMA32_TXRING, 0);
++		/*
++		 * Complete the queued frames now, while their nodes (and the
++		 * vap) still exist: after interface down or before detach
++		 * bwn_dma_setup() does not run again.  If the engine did not
++		 * stop it may still read them: leave them in the ring.
++		 */
++		if (error == 0) {
++			bwn_dma_tx_drain(dr);
++			dr->dr_curslot = -1;
++			dr->dr_usedslot = 0;
++			dr->dr_stop = 0;
++		}
+ 	} else {
+ 		bwn_dma_rx_reset(dr->dr_mac, dr->dr_base, dr->dr_type);
+ 		if (dr->dr_type == BHND_DMA_ADDR_64BIT) {
+@@ -3487,6 +3940,34 @@
  }
  
  static void
@@ -815,11 +893,10 @@
  bwn_dma_free_descbuf(struct bwn_dma_ring *dr,
      struct bwn_dmadesc_meta *meta)
  {
-@@ -3693,6 +4146,20 @@
- 	    BWN_READ_4(mac, BWN_MACCTL) & ~BWN_MACCTL_GPOUT_MASK);
+@@ -3694,6 +4175,20 @@
  	BWN_WRITE_2(mac, BWN_GPIO_MASK,
  	    BWN_READ_2(mac, BWN_GPIO_MASK) | pins);
-+
+ 
 +	/*
 +	 * Antenna 0 is shared with Bluetooth through a switch on GPIO 7.  The
 +	 * ucode sets GPIO 7 in psm_gpio_out, but the pin was never enabled as
@@ -833,10 +910,11 @@
 +		    BWN_READ_2(mac, BWN_GPIO_MASK) | 0x0080);
 +		pins |= 0x0080;
 +	}
- 
++
  	if (sc->sc_board_info.board_flags & BHND_BFL_PACTRL) {
  		/* MAC core is responsible for toggling PAREF via gpio9 */
-@@ -3799,6 +4266,8 @@
+ 		BWN_WRITE_2(mac, BWN_GPIO_MASK,
+@@ -3799,6 +4294,8 @@
  	else if (ic->ic_opmode == IEEE80211_M_IBSS)
  		ctl &= ~BWN_MACCTL_STA;
  	ctl |= sc->sc_filters;
@@ -845,7 +923,41 @@
  
  	if (bhnd_get_hwrev(sc->sc_dev) <= 4)
  		ctl |= BWN_MACCTL_PROMISC;
-@@ -4552,6 +5021,8 @@
+@@ -4111,7 +4608,9 @@
+ 		return (EOPNOTSUPP);
+ 	}
+ 
+-	device_printf(sc->sc_dev, "ucode fw: %s\n", filename);
++	/* printed on every core init: only once unless hw.bwn.verbose */
++	if (bwn_verbose || !mac->mac_fw_announced)
++		device_printf(sc->sc_dev, "ucode fw: %s\n", filename);
+ 	error = bwn_fw_get(mac, type, filename, &fw->ucode);
+ 	if (error) {
+ 		bwn_release_firmware(mac);
+@@ -4439,12 +4938,16 @@
+ 
+ 	time = bwn_shm_read_2(mac, BWN_SHARED, BWN_SHARED_UCODE_TIME);
+ 	if (mac->mac_fw.opensource == 0) {
+-		device_printf(sc->sc_dev,
+-		    "firmware version (rev %u patch %u date %#x time %#x)\n",
+-		    mac->mac_fw.rev, mac->mac_fw.patch, date, time);
+-		if (mac->mac_fw.no_pcmfile)
+-			device_printf(sc->sc_dev,
+-			    "no HW crypto acceleration due to pcm5\n");
++		/* printed on every core init: only once unless hw.bwn.verbose */
++		if (bwn_verbose || !mac->mac_fw_announced) {
++			device_printf(sc->sc_dev, "firmware version "
++			    "(rev %u patch %u date %#x time %#x)\n",
++			    mac->mac_fw.rev, mac->mac_fw.patch, date, time);
++			if (mac->mac_fw.no_pcmfile)
++				device_printf(sc->sc_dev,
++				    "no HW crypto acceleration due to pcm5\n");
++		}
++		mac->mac_fw_announced = 1;
+ 	} else {
+ 		mac->mac_fw.patch = time;
+ 		fwcaps = bwn_fwcaps_read(mac);
+@@ -4552,6 +5055,8 @@
  	channelcookie = chan;
  	if (IEEE80211_IS_CHAN_5GHZ(ic->ic_curchan))
  		channelcookie |= 0x100;
@@ -854,7 +966,7 @@
  	savedcookie = bwn_shm_read_2(mac, BWN_SHARED, BWN_SHARED_CHAN);
  	bwn_shm_write_2(mac, BWN_SHARED, BWN_SHARED_CHAN, channelcookie);
  	error = phy->switch_channel(mac, chan);
-@@ -4559,6 +5030,7 @@
+@@ -4559,6 +5064,7 @@
  		goto fail;
  
  	mac->mac_phy.chan = chan;
@@ -862,7 +974,7 @@
  	DELAY(8000);
  	return (0);
  fail:
-@@ -4628,6 +5100,16 @@
+@@ -4628,6 +5134,16 @@
  	     _IEEE80211_SHIFTMASK(p->wmep_logcwmax, WME_PARAM_LOGCWMAX);
  	params[BWN_WMEPARAM_CWCUR] =
  	     _IEEE80211_SHIFTMASK(p->wmep_logcwmin, WME_PARAM_LOGCWMIN);
@@ -879,7 +991,7 @@
  	params[BWN_WMEPARAM_AIFS] = p->wmep_aifsn;
  	params[BWN_WMEPARAM_BSLOTS] = slot;
  	params[BWN_WMEPARAM_REGGAP] = slot + p->wmep_aifsn;
-@@ -4666,6 +5148,21 @@
+@@ -4666,6 +5182,21 @@
  		tmp |= (uint32_t) (mac_bssid[i + 3]) << 24;
  		bwn_ram_write(mac, 0x20 + i, tmp);
  	}
@@ -901,7 +1013,7 @@
  }
  
  static void
-@@ -4821,7 +5318,63 @@
+@@ -4821,6 +5352,62 @@
  	mac->mac_status = BWN_MAC_STATUS_INITED;
  }
  
@@ -912,7 +1024,7 @@
 + * run the PHY init again.  Microcode, initvals, DMA and keys are kept.
 + * The caller switches to the target channel afterwards.
 + */
- static int
++static int
 +bwn_nphy_bw_switch(struct bwn_mac *mac)
 +{
 +	struct bwn_softc *sc = mac->mac_sc;
@@ -961,11 +1073,10 @@
 +	return (error);
 +}
 +
-+static int
+ static int
  bwn_switch_band(struct bwn_softc *sc, struct ieee80211_channel *chan)
  {
- 	struct bwn_mac *up_dev = NULL;
-@@ -4852,9 +5405,20 @@
+@@ -4852,8 +5439,19 @@
  		device_printf(sc->sc_dev, "Could not find a device\n");
  		return (ENODEV);
  	}
@@ -973,21 +1084,20 @@
 +	if (up_dev == sc->sc_curmac && sc->sc_curmac->mac_phy.gmode == gmode &&
 +	    (up_dev->mac_phy.type != BWN_PHYTYPE_N ||
 +	    up_dev->mac_phy.hw_bw40 == !!IEEE80211_IS_CHAN_HT40(chan)))
- 		return (0);
- 
++		return (0);
++
 +	/* Same band, only the N-PHY bandwidth changes (e.g. scan on HT40) */
 +	if (bwn_fastbw && up_dev == sc->sc_curmac &&
 +	    up_dev->mac_phy.gmode == gmode &&
 +	    up_dev->mac_phy.type == BWN_PHYTYPE_N &&
 +	    up_dev->mac_status >= BWN_MAC_STATUS_INITED &&
 +	    bwn_nphy_bw_switch(up_dev) == 0)
-+		return (0);
+ 		return (0);
 +	bwn_fullbw_cnt++;
-+
+ 
  	DPRINTF(sc, BWN_DEBUG_RF | BWN_DEBUG_PHY | BWN_DEBUG_RESET,
  	    "switching to %s-GHz band\n",
- 	    IEEE80211_IS_CHAN_2GHZ(chan) ? "2" : "5");
-@@ -4996,6 +5560,7 @@
+@@ -4996,6 +5594,7 @@
  		bwn_set_pretbtt(mac);
  		bwn_spu_setdelay(mac, 0);
  		bwn_set_macaddr(mac);
@@ -995,7 +1105,7 @@
  	}
  
  	BWN_UNLOCK(sc);
-@@ -5023,7 +5588,8 @@
+@@ -5023,7 +5622,8 @@
  {
  	struct bwn_mac *mac = arg;
  	struct bwn_softc *sc = mac->mac_sc;
@@ -1005,7 +1115,7 @@
  
  	if (mac->mac_status < BWN_MAC_STATUS_STARTED ||
  	    (sc->sc_flags & BWN_FLAG_INVALID))
-@@ -5039,22 +5605,37 @@
+@@ -5039,22 +5639,37 @@
  		return (FILTER_HANDLED);
  	DPRINTF(sc, BWN_DEBUG_INTR, "%s: reason=0x%08x\n", __func__, reason);
  
@@ -1054,19 +1164,18 @@
  
  	BWN_BARRIER(mac, 0, 0, BUS_SPACE_BARRIER_READ|BUS_SPACE_BARRIER_WRITE);
  
-@@ -5077,7 +5658,11 @@
+@@ -5077,6 +5692,10 @@
  		return;
  	}
  
 +	mac->mac_reason_intr = atomic_readandclear_32(&mac->mac_reason_intr_pend);
- 	for (i = 0; i < N(mac->mac_reason); i++)
++	for (i = 0; i < N(mac->mac_reason); i++)
 +		mac->mac_reason[i] =
 +		    atomic_readandclear_32(&mac->mac_reason_pend[i]);
-+	for (i = 0; i < N(mac->mac_reason); i++)
+ 	for (i = 0; i < N(mac->mac_reason); i++)
  		merged |= mac->mac_reason[i];
  
- 	if (mac->mac_reason_intr & BWN_INTR_MAC_TXERR)
-@@ -5085,6 +5670,18 @@
+@@ -5085,6 +5704,18 @@
  
  	if (mac->mac_reason_intr & BWN_INTR_PHY_TXERR) {
  		DPRINTF(sc, BWN_DEBUG_INTR, "%s: PHY trans error\n", __func__);
@@ -1085,7 +1194,7 @@
  		mac->mac_phy.txerrors--;
  		if (mac->mac_phy.txerrors == 0) {
  			mac->mac_phy.txerrors = BWN_TXERROR_MAX;
-@@ -5142,6 +5739,26 @@
+@@ -5142,6 +5773,26 @@
  	if (mac->mac_reason_intr & BWN_INTR_TX_OK) {
  		bwn_intr_txeof(mac);
  		tx = 1;
@@ -1112,7 +1221,16 @@
  	}
  
  	BWN_WRITE_4(mac, BWN_INTR_MASK, mac->mac_intr_mask);
-@@ -5426,6 +6043,38 @@
+@@ -5385,7 +6036,7 @@
+ 
+ 	slot = dr->dr_curslot;
+ 	for (; slot != curslot; slot = bwn_dma_nextslot(dr, slot))
+-		bwn_dma_rxeof(dr, &slot);
++		bwn_dma_rxeof(dr, &slot, curslot);
+ 
+ 	bus_dmamap_sync(dr->dr_ring_dtag, dr->dr_ring_dmap,
+ 	    BUS_DMASYNC_PREWRITE);
+@@ -5426,6 +6077,38 @@
  		stat.im = (tmp & 0x0040) ? 1 : 0;
  		stat.ampdu = (tmp & 0x0020) ? 1 : 0;
  		stat.ack = (tmp & 0x0002) ? 1 : 0;
@@ -1151,7 +1269,66 @@
  
  		DPRINTF(mac->mac_sc, BWN_DEBUG_XMIT,
  		    "%s: cookie=%d, seq=%d, phystat=0x%02x, framecnt=%d, "
-@@ -5616,7 +6265,8 @@
+@@ -5548,7 +6231,7 @@
+ }
+ 
+ static void
+-bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot)
++bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot, int curslot)
+ {
+ 	struct bwn_mac *mac = dr->dr_mac;
+ 	struct bwn_softc *sc = mac->mac_sc;
+@@ -5576,31 +6259,38 @@
+ 	len = le16toh(rxhdr->frame_len);
+ 	if (len <= 0) {
+ 		counter_u64_add(sc->sc_ic.ic_ierrors, 1);
++		m_freem(m);
+ 		return;
+ 	}
+ 	if (bwn_dma_check_redzone(dr, m)) {
+ 		device_printf(sc->sc_dev, "redzone error.\n");
+-		bwn_dma_set_redzone(dr, m);
+-		bus_dmamap_sync(dma->rxbuf_dtag, meta->mt_dmap,
+-		    BUS_DMASYNC_PREWRITE);
++		counter_u64_add(sc->sc_ic.ic_ierrors, 1);
++		m_freem(m);
+ 		return;
+ 	}
+-	if (len > dr->dr_rx_bufsize) {
+-		tmp = len;
+-		while (1) {
++	if (len + dr->dr_frameoffset > dr->dr_rx_bufsize) {
++		/*
++		 * The frame did not fit into the buffer and the hardware
++		 * continued it in the following slot(s).  Drop it and hand
++		 * those buffers back.  Leave *slot at the last slot of the
++		 * frame: bwn_dma_rx() advances it to the next one.  Never go
++		 * past the slots the hardware has completed.
++		 */
++		tmp = len + dr->dr_frameoffset - dr->dr_rx_bufsize;
++		while (tmp > 0 && bwn_dma_nextslot(dr, *slot) != curslot) {
++			*slot = bwn_dma_nextslot(dr, *slot);
+ 			dr->getdesc(dr, *slot, &desc, &meta);
+ 			bwn_dma_set_redzone(dr, meta->mt_m);
+ 			bus_dmamap_sync(dma->rxbuf_dtag, meta->mt_dmap,
+ 			    BUS_DMASYNC_PREWRITE);
+-			*slot = bwn_dma_nextslot(dr, *slot);
+ 			cnt++;
+ 			tmp -= dr->dr_rx_bufsize;
+-			if (tmp <= 0)
+-				break;
+ 		}
+-		device_printf(sc->sc_dev, "too small buffer "
++		BWN_RXLOG(sc, "too small buffer "
+ 		       "(len %u buffer %u dropped %d)\n",
+-		       len, dr->dr_rx_bufsize, cnt);
++		       len, dr->dr_rx_bufsize, cnt + 1);
++		counter_u64_add(sc->sc_ic.ic_ierrors, 1);
++		m_freem(m);
+ 		return;
+ 	}
+ 
+@@ -5615,8 +6305,10 @@
  	}
  
  	if (macstat & BWN_RX_MAC_FCSERR) {
@@ -1159,9 +1336,11 @@
 +		if (!(mac->mac_sc->sc_filters & BWN_MACCTL_PASS_BADFCS) && !bwn_rxfer) {
 +			mac->mac_stats.rx_fcs++;
  			device_printf(sc->sc_dev, "RX drop\n");
- 			m_freem(m);
++			m_freem(m);
  			return;
-@@ -5636,9 +6286,14 @@
+ 		}
+ 	}
+@@ -5634,9 +6326,14 @@
  	struct bwn_stats *stats = &mac->mac_stats;
  
  	BWN_ASSERT_LOCKED(mac->mac_sc);
@@ -1178,7 +1357,7 @@
  	if (status->ampdu)
  		device_printf(sc->sc_dev, "TODO: STATUS AMPDU\n");
  	if (status->rtscnt) {
-@@ -5730,7 +6385,8 @@
+@@ -5728,7 +6425,8 @@
  	}
  
  	if (macstat & BWN_RX_MAC_FCSERR) {
@@ -1188,7 +1367,17 @@
  			device_printf(sc->sc_dev, "%s: FCS error", __func__);
  			goto error;
  		}
-@@ -5974,11 +6630,15 @@
+@@ -5854,8 +6552,7 @@
+ 	/*
+ 	 * Setup RX buf descriptor
+ 	 */
+-	dr->setdesc(dr, desc, meta->mt_paddr, meta->mt_m->m_len -
+-	    sizeof(*hdr), 0, 0, 0);
++	dr->setdesc(dr, desc, meta->mt_paddr, dr->dr_rx_bufsize, 0, 0, 0);
+ 	return (error);
+ }
+ 
+@@ -5972,11 +6669,15 @@
  	struct ieee80211_node *ni;
  	struct ieee80211com *ic = &sc->sc_ic;
  	uint32_t macstat;
@@ -1205,7 +1394,7 @@
  
  	phystat0 = le16toh(rxhdr->phy_status0);
  
-@@ -6002,12 +6662,18 @@
+@@ -6000,23 +6701,29 @@
  
  	phytype = chanstat & BWN_RX_CHAN_PHYTYPE;
  
@@ -1220,7 +1409,7 @@
 +	}
 +	if (phystat0 & (BWN_RX_PHYST0_PLCPHCF | BWN_RX_PHYST0_PLCPFV)) {
 +		stats->rx_plcp++;
-+		device_printf(sc->sc_dev, "TODO RX: RX_FLAG_FAILED_PLCP_CRC\n");
++		BWN_RXLOG(sc, "TODO RX: RX_FLAG_FAILED_PLCP_CRC\n");
 +	}
 +	if (macstat & BWN_RX_MAC_DECERR) {
 +		stats->rx_decrypt++;
@@ -1229,7 +1418,20 @@
  
  	padding = (macstat & BWN_RX_MAC_PADDING) ? 2 : 0;
  	if (m->m_pkthdr.len < (sizeof(struct bwn_plcp6) + padding)) {
-@@ -6031,7 +6697,15 @@
+-		device_printf(sc->sc_dev, "frame too short (length=%d)\n",
++		BWN_RXLOG(sc, "frame too short (length=%d)\n",
+ 		    m->m_pkthdr.len);
+ 		goto drop;
+ 	}
+ 	plcp = (struct bwn_plcp6 *)(mp + padding);
+ 	m_adj(m, sizeof(struct bwn_plcp6) + padding);
+ 	if (m->m_pkthdr.len < IEEE80211_MIN_LEN) {
+-		device_printf(sc->sc_dev, "frame too short (length=%d)\n",
++		BWN_RXLOG(sc, "frame too short (length=%d)\n",
+ 		    m->m_pkthdr.len);
+ 		goto drop;
+ 	}
+@@ -6029,7 +6736,15 @@
  		    (macstat & BWN_RX_MAC_KEYIDX) >> BWN_RX_MAC_KEYIDX_SHIFT);
  	}
  
@@ -1246,7 +1448,7 @@
  		rate = bwn_plcp_get_ofdmrate(mac, plcp,
  		    phytype == BWN_PHYTYPE_A);
  	else
-@@ -6040,8 +6714,39 @@
+@@ -6038,7 +6753,38 @@
  		if (!(mac->mac_sc->sc_filters & BWN_MACCTL_PASS_BADPLCP))
  			goto drop;
  	}
@@ -1268,7 +1470,7 @@
 +	}
 +	if (bwn_rxfer_me) {
 +		struct ieee80211vap *fvap = TAILQ_FIRST(&sc->sc_ic.ic_vaps);
- 
++
 +		if (fvap == NULL ||
 +		    !IEEE80211_ADDR_EQ(wh->i_addr1, fvap->iv_myaddr))
 +			feridx = -1;
@@ -1283,11 +1485,10 @@
 +		stats->rx_fer_ok[feridx]++;
 +	sc->sc_rx_rate = bwn_led_rate(isht ? (rate | IEEE80211_RATE_MCS) :
 +	    bwn_hwrate2ieeerate(rate));
-+
+ 
  	/* rssi/noise */
  	switch (phytype) {
- 	case BWN_PHYTYPE_A:
-@@ -6055,6 +6760,10 @@
+@@ -6053,6 +6799,10 @@
  		break;
  	case BWN_PHYTYPE_N:
  		/* Broadcom has code for min/avg, but always used max */
@@ -1298,13 +1499,11 @@
  		if (rxhdr->phy.n.power0 == 16 || rxhdr->phy.n.power0 == 32)
  			rssi = max(rxhdr->phy.n.power1, rxhdr->ps2.n.power2);
  		else
-@@ -6077,17 +6786,36 @@
+@@ -6075,17 +6825,36 @@
  	 * RSSI here is absolute, not relative to the noise floor.
  	 */
  	noise = mac->mac_stats.link_noise;
 -	rssi = rssi - noise;
--
--	/* RX radio tap */
 +	sig_dbm = rssi;
 +	/*
 +	 * net80211 wants the signal relative to the noise floor in 0.5 dB
@@ -1319,7 +1518,8 @@
 +		rssi = 0;
 +	else if (rssi > 127)
 +		rssi = 127;
-+
+ 
+-	/* RX radio tap */
 +	/* RX radio tap: absolute dBm */
  	if (ieee80211_radiotap_active(ic))
 -		bwn_rx_radiotap(mac, m, rxhdr, plcp, rate, rssi, noise);
@@ -1339,20 +1539,23 @@
  		ieee80211_input(ni, m, rssi, noise);
  		ieee80211_free_node(ni);
  	} else
-@@ -6096,6 +6824,7 @@
+@@ -6094,7 +6863,9 @@
  	BWN_LOCK(sc);
  	return;
  drop:
+-	device_printf(sc->sc_dev, "%s: dropped\n", __func__);
 +	stats->rx_drops++;
- 	device_printf(sc->sc_dev, "%s: dropped\n", __func__);
- 	m_freem(m);
++	BWN_RXLOG(sc, "%s: dropped\n", __func__);
++	m_freem(m);
  }
-@@ -6127,7 +6856,29 @@
+ 
+ static void
+@@ -6124,6 +6895,28 @@
  	ieee80211_ratectl_tx_complete(ni, &txs);
  }
  
 +/* Count only validated, final, non-aggregated packet completions. */
- static void
++static void
 +bwn_count_tx_complete(struct bwn_mac *mac, struct mbuf *m,
 +    const struct bwn_txstatus *status)
 +{
@@ -1373,11 +1576,10 @@
 +	}
 +}
 +
-+static void
+ static void
  bwn_dma_handle_txeof(struct bwn_mac *mac,
      const struct bwn_txstatus *status)
- {
-@@ -6161,7 +6912,11 @@
+@@ -6158,7 +6951,11 @@
  			KASSERT(meta->mt_m != NULL,
  			    ("%s:%d: fail", __func__, __LINE__));
  
@@ -1390,7 +1592,7 @@
  			ieee80211_tx_complete(meta->mt_ni, meta->mt_m, 0);
  			meta->mt_ni = NULL;
  			meta->mt_m = NULL;
-@@ -6198,6 +6953,7 @@
+@@ -6195,6 +6992,7 @@
  
  	tq->tq_used -= roundup(tp->tp_m->m_pkthdr.len + BWN_HDRSIZE(mac), 4);
  	tq->tq_free++;
@@ -1398,7 +1600,7 @@
  
  	if (tp->tp_ni != NULL) {
  		/*
-@@ -6311,15 +7067,30 @@
+@@ -6308,6 +7106,22 @@
  	return (BWN_CCK_RATE_1MB);
  }
  
@@ -1407,7 +1609,7 @@
 + * name the control sideband (brcmsmac mimo_ctlchbw).  HT40U = control
 + * channel is the lower half, HT40D = control channel is the upper half.
 + */
- static uint16_t
++static uint16_t
 +bwn_tx_bw20(struct bwn_mac *mac)
 +{
 +	struct ieee80211_channel *c = mac->mac_sc->sc_ic.ic_curchan;
@@ -1418,10 +1620,10 @@
 +	return (BWN_TXH_PHY1_BW_20);
 +}
 +
-+static uint16_t
+ static uint16_t
  bwn_set_txhdr_phyctl1(struct bwn_mac *mac, uint8_t bitrate)
  {
- 	struct bwn_phy *phy = &mac->mac_phy;
+@@ -6315,8 +7129,7 @@
  	uint16_t control = 0;
  	uint16_t bw;
  
@@ -1431,7 +1633,16 @@
  
  	if (BWN_ISCCKRATE(bitrate) && phy->type != BWN_PHYTYPE_LP) {
  		control = bw;
-@@ -6399,7 +7170,10 @@
+@@ -6363,7 +7176,7 @@
+ 			control |= BWN_TXH_PHY1_MODUL_QAM16;
+ 			break;
+ 		case BWN_OFDM_RATE_48MB:
+-			control |= BWN_TXH_PHY1_CRATE_1_2;
++			control |= BWN_TXH_PHY1_CRATE_2_3;
+ 			control |= BWN_TXH_PHY1_MODUL_QAM64;
+ 			break;
+ 		case BWN_OFDM_RATE_54MB:
+@@ -6396,7 +7209,10 @@
  	uint32_t macctl = 0;
  	int rts_rate, rts_rate_fb, ismcast, isshort, type;
  	uint16_t phyctl = 0;
@@ -1443,7 +1654,7 @@
  	int fill_phy_ctl1 = 0;
  
  	wh = mtod(m, struct ieee80211_frame *);
-@@ -6413,6 +7187,7 @@
+@@ -6410,6 +7226,7 @@
  	    || (phy->type == BWN_PHYTYPE_HT))
  		fill_phy_ctl1 = 1;
  
@@ -1451,7 +1662,7 @@
  	/*
  	 * Find TX rate
  	 */
-@@ -6423,18 +7198,69 @@
+@@ -6420,17 +7237,68 @@
  	else if (tp->ucastrate != IEEE80211_FIXED_RATE_NONE)
  		rate = rate_fb = tp->ucastrate;
  	else {
@@ -1505,7 +1716,7 @@
 +		rate = bwn_ieeerate2hwrate(sc, rate);
 +		rate_fb = bwn_ieeerate2hwrate(sc, rate_fb);
 +	}
- 
++
 +	/*
 +	 * CCK does not exist on 5 GHz.  During a scan net80211 hands us the
 +	 * BSS node, whose txparams belong to the band we are associated on
@@ -1522,11 +1733,10 @@
 +		if (BWN_ISCCKRATE(rate_fb))
 +			rate_fb = BWN_OFDM_RATE_6MB;
 +	}
-+
+ 
  	txhdr->phyrate = (BWN_ISOFDMRATE(rate)) ? bwn_plcp_getofdm(rate) :
  	    bwn_plcp_getcck(rate);
- 	bcopy(wh->i_fc, txhdr->macfc, sizeof(txhdr->macfc));
-@@ -6468,12 +7294,50 @@
+@@ -6465,12 +7333,50 @@
  
  	bwn_plcp_genhdr((struct bwn_plcp4 *)(&txhdr->plcp_fb),
  	    m->m_pkthdr.len + IEEE80211_CRC_LEN, rate_fb);
@@ -1577,7 +1787,7 @@
  	/* XXX preamble? obey net80211 */
  	if (isshort && (rate == BWN_CCK_RATE_2MB || rate == BWN_CCK_RATE_5MB ||
  	     rate == BWN_CCK_RATE_11MB))
-@@ -6481,6 +7345,9 @@
+@@ -6478,6 +7384,9 @@
  
  	if (! phy->gmode)
  		macctl |= BWN_TX_MAC_5GHZ;
@@ -1587,7 +1797,7 @@
  
  	/* XXX TX antenna selection */
  
-@@ -6508,6 +7375,12 @@
+@@ -6505,6 +7414,12 @@
  		macctl |= BWN_TX_MAC_ACK;
  
  	macctl |= (BWN_TX_MAC_HWSEQ | BWN_TX_MAC_START_MSDU);
@@ -1600,7 +1810,7 @@
  	if (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
  	    m->m_pkthdr.len + IEEE80211_CRC_LEN > vap->iv_rtsthreshold)
  		macctl |= BWN_TX_MAC_LONGFRAME;
-@@ -6524,14 +7397,51 @@
+@@ -6521,12 +7436,49 @@
  		/* XXX 'rate' here is hardware rate now, not the net80211 rate */
  		mprot = ieee80211_alloc_prot(ni, m, rate, ic->ic_protmode);
  		if (mprot == NULL) {
@@ -1615,8 +1825,7 @@
 +		{
 +			int ack_dur, cts_dur = 0, data_dur, prot_dur;
 +			int fb_ack_dur, fb_data_dur, fb_prot_dur;
- 
--		switch (mac->mac_fw.fw_hdr_format) {
++
 +			len = m->m_pkthdr.len + IEEE80211_CRC_LEN;
 +			if (ismcs) {
 +				/* HT PPDU time excludes SIFS; 16 us also covers 2.4 GHz's
@@ -1648,12 +1857,10 @@
 +			/* Reused below after the protection frame has been copied. */
 +			txhdr->rts_dur_fb = htole16(fb_prot_dur);
 +		}
-+
-+		switch (mac->mac_fw.fw_hdr_format) {
+ 
+ 		switch (mac->mac_fw.fw_hdr_format) {
  		case BWN_FW_HDR_351:
- 			prot_ptr = txhdr->body.r351.rts_frame;
- 			break;
-@@ -6588,8 +7498,6 @@
+@@ -6585,8 +7537,6 @@
  			break;
  		}
  
@@ -1662,7 +1869,7 @@
  		if (BWN_ISOFDMRATE(rts_rate)) {
  			txhdr->eftypes |= BWN_TX_EFT_RTS_OFDM;
  			txhdr->phyrate_rts = bwn_plcp_getofdm(rts_rate);
-@@ -6609,6 +7517,21 @@
+@@ -6606,6 +7556,21 @@
  	if (fill_phy_ctl1) {
  		txhdr->phyctl_1 = htole16(bwn_set_txhdr_phyctl1(mac, rate));
  		txhdr->phyctl_1fb = htole16(bwn_set_txhdr_phyctl1(mac, rate_fb));
@@ -1684,7 +1891,7 @@
  	}
  
  	switch (mac->mac_fw.fw_hdr_format) {
-@@ -6623,6 +7546,44 @@
+@@ -6620,6 +7585,48 @@
  		break;
  	}
  
@@ -1703,6 +1910,10 @@
 +			    htole16(MIN(sc->sc_ampdu_len, 0xffff));
 +			txhdr->body.r598.min_m_bytes = 0;
 +		}
++		if (mac->mac_fw.fw_hdr_format == BWN_FW_HDR_598 &&
++		    sc->sc_ampdu_pos == BWN_AMPDU_FIRST && bwn_ampdu_preload > 0)
++			txhdr->body.r598.preload_size = htole16(
++			    MIN(sc->sc_ampdu_len, (uint32_t)bwn_ampdu_preload));
 +		/*
 +		 * Fallback = main MCS (b43 A-MPDU patches force an HT fallback):
 +		 * an aggregate retried at a legacy fallback rate cannot work.
@@ -1729,7 +1940,7 @@
  	txhdr->macctl = htole32(macctl);
  	txhdr->phyctl = htole16(phyctl);
  
-@@ -6637,7 +7598,20 @@
+@@ -6634,7 +7641,20 @@
  		    (rate == BWN_CCK_RATE_2MB || rate == BWN_CCK_RATE_5MB ||
  		     rate == BWN_CCK_RATE_11MB))
  			sc->sc_tx_th.wt_flags |= IEEE80211_RADIOTAP_F_SHORTPRE;
@@ -1751,12 +1962,10 @@
  
  		ieee80211_radiotap_tx(vap, m);
  	}
-@@ -6672,6 +7646,51 @@
- 		plcp->o.data |= htole32(plen << 16);
- 		raw[0] = bwn_plcp_getcck(rate);
+@@ -6671,6 +7691,51 @@
  	}
-+}
-+
+ }
+ 
 +/*
 + * HT-MCS0 uses the same six-byte PLCP storage as the brcmsmac D11 header.
 + * Keep this helper separate from the legacy generator until the complete
@@ -1800,10 +2009,12 @@
 +	nsyms = ((16 + 8 * octets + 6) * 1000 + k - 1) / k;
 +	/* HT-LTFs (one per stream) plus HT-SIG(2) and HT-STF(1). */
 +	return ((uint16_t)(3 * (nsyms + nss + 3) - 3));
- }
- 
++}
++
  static uint8_t
-@@ -6835,6 +7854,14 @@
+ bwn_antenna_sanitize(struct bwn_mac *mac, uint8_t n)
+ {
+@@ -6832,6 +7897,14 @@
  bwn_set_slot_time(struct bwn_mac *mac, uint16_t time)
  {
  
@@ -1818,7 +2029,7 @@
  	/* XXX should exit if 5GHz band .. */
  	if (mac->mac_phy.type != BWN_PHYTYPE_G)
  		return;
-@@ -6853,6 +7880,8 @@
+@@ -6850,6 +7923,8 @@
  	if ((mac->mac_flags & BWN_MAC_FLAG_WME) == 0)
  		return (mac->mac_method.dma.wme[WME_AC_BE]);
  
@@ -1827,7 +2038,7 @@
  	switch (prio) {
  	case 3:
  		return (mac->mac_method.dma.wme[WME_AC_VO]);
-@@ -6956,11 +7985,97 @@
+@@ -6953,11 +8028,97 @@
  	}
  	if (mac->mac_phy.task_15s)
  		mac->mac_phy.task_15s(mac);
@@ -1925,7 +2136,7 @@
  bwn_task_30s(struct bwn_mac *mac)
  {
  
-@@ -7061,6 +8176,7 @@
+@@ -7058,6 +8219,7 @@
  	uint16_t low_mactime_now;
  	uint16_t mt;
  
@@ -1933,7 +2144,7 @@
  	if (htole16(rxhdr->phy_status0) & BWN_RX_PHYST0_SHORTPRMBL)
  		sc->sc_rx_th.wr_flags |= IEEE80211_RADIOTAP_F_SHORTPRE;
  
-@@ -7088,6 +8204,21 @@
+@@ -7085,6 +8247,21 @@
  
  	sc->sc_rx_th.wr_tsf = tsf;
  	sc->sc_rx_th.wr_rate = rate;
@@ -1955,7 +2166,7 @@
  	sc->sc_rx_th.wr_antsignal = rssi;
  	sc->sc_rx_th.wr_antnoise = noise;
  }
-@@ -7560,6 +8691,7 @@
+@@ -7557,6 +8734,7 @@
  		panic("unknown LED event %d\n", event);
  		break;
  	}
@@ -1963,7 +2174,15 @@
  	bwn_led_blink_start(mac, bwn_led_duration[rate].on_dur,
  	    bwn_led_duration[rate].off_dur);
  }
-@@ -7705,6 +8837,204 @@
+@@ -7695,13 +8873,219 @@
+ 
+ 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
+ 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+-	    "linknoise", CTLFLAG_RW, &stats->rts, 0, "Noise level");
++	    "linknoise", CTLFLAG_RD, &stats->link_noise, 0, "Noise level");
+ 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
+ 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+ 	    "rts", CTLFLAG_RW, &stats->rts, 0, "RTS");
  	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
  	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
  	    "rtsfail", CTLFLAG_RW, &stats->rtsfail, 0, "RTS failed to send");
@@ -1991,6 +2210,10 @@
 +	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 +	    "tx_start_fail", CTLFLAG_RD, &stats->tx_start_fail, 0,
 +	    "TX preparation failures");
++	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
++	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
++	    "tx_ampdu_unwind", CTLFLAG_RD, &stats->tx_ampdu_unwind, 0,
++	    "A-MPDUs dropped before publishing after a subframe failed");
 +	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
 +	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 +	    "tx_hdr_fail", CTLFLAG_RD, &stats->tx_hdr_fail, 0,
@@ -2059,6 +2282,10 @@
 +	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 +	    "gpio_oe", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 +	    bwn_sysctl_gpio_oe, "I", "debug: PSM GPIO output enable (0x49e)");
++	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
++	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
++	    "rxiq", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
++	    bwn_sysctl_rxiq, "A", "debug: N-PHY RX IQ comp a0 b0 a1 b1");
 +	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 +	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 +	    "rc", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
@@ -2168,7 +2395,7 @@
  
  #ifdef BWN_DEBUG
  	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
-@@ -7736,3 +9066,1029 @@
+@@ -7733,3 +9117,1161 @@
  MODULE_DEPEND(bwn, firmware, 1, 1, 1);		/* firmware support */
  MODULE_DEPEND(bwn, wlan_amrr, 1, 1, 1);
  MODULE_VERSION(bwn, 1);
@@ -2324,6 +2551,16 @@
 + * BCM43224 tested its PA compresses ~10 dB earlier than core 0's.
 + */
 +#define	BWN_PW_DWELL	30	/* active 100 ms intervals on the home level */
++
++/* hw.bwn.pwstep, limited so the highest level stays within the 0-64 range
++ * of bwn_nphy_set_txpi_offset() on both cores. */
++static int
++bwn_pw_step(void)
++{
++
++	return (MAX(0, MIN(bwn_pwstep, 64 / (BWN_PW_NA - 1 + BWN_PW_NB - 1))));
++}
++
 +#define	BWN_PW_PROBE	15	/* active intervals on a probed level */
 +
 +static void
@@ -2332,12 +2569,27 @@
 +	struct bwn_softc *sc = arg;
 +	struct bwn_mac *mac;
 +
++	struct bwn_pw *pw = &sc->sc_pw;
++	int w0, w1;
++
 +	BWN_LOCK(sc);
 +	mac = sc->sc_curmac;
-+	if (mac != NULL && mac->mac_phy.type == BWN_PHYTYPE_N)
-+		(void)bwn_nphy_set_txpi_offset(mac, sc->sc_pw.want0,
-+		    sc->sc_pw.want1);
-+	sc->sc_pw.pending = 0;
++	w0 = pw->want0;
++	w1 = pw->want1;
++	if (mac != NULL && mac->mac_phy.type == BWN_PHYTYPE_N &&
++	    bwn_nphy_set_txpi_offset(mac, w0, w1) == 0) {
++		pw->applied0 = w0;
++		pw->applied1 = w1;
++		/* Rate statistics count from the moment the level is on air. */
++		memset(sc->sc_rc.att, 0, sizeof(sc->sc_rc.att));
++		memset(sc->sc_rc.succ, 0, sizeof(sc->sc_rc.succ));
++		pw->cnt = 0;
++	} else {
++		/* Unknown state: bwn_pw_update() retries and skips samples. */
++		pw->applied0 = pw->applied1 = -1;
++		pw->apply_fail++;
++	}
++	pw->pending = 0;
 +	BWN_UNLOCK(sc);
 +}
 +
@@ -2355,8 +2607,8 @@
 +	memset(rc->succ, 0, sizeof(rc->succ));
 +	pw->cur = l;
 +	pw->cnt = 0;
-+	pw->want0 = (l / BWN_PW_NB) * bwn_pwstep;
-+	pw->want1 = (l / BWN_PW_NB + l % BWN_PW_NB) * bwn_pwstep;
++	pw->want0 = (l / BWN_PW_NB) * bwn_pw_step();
++	pw->want1 = (l / BWN_PW_NB + l % BWN_PW_NB) * bwn_pw_step();
 +	pw->switches++;
 +	if (!pw->pending) {
 +		pw->pending = 1;
@@ -2380,7 +2632,7 @@
 +	    sc->sc_ic.ic_curchan != NULL &&
 +	    IEEE80211_IS_CHAN_5GHZ(sc->sc_ic.ic_curchan)) {
 +		pw->cur = pw->home = MIN(bwn_pwc1start, BWN_PW_NB - 1);
-+		pw->want1 = pw->home * bwn_pwstep;
++		pw->want1 = pw->home * bwn_pw_step();
 +	}
 +	if ((w0 != pw->want0 || w1 != pw->want1) && !pw->pending) {
 +		pw->pending = 1;
@@ -2402,7 +2654,15 @@
 +			bwn_pw_reset(sc);
 +		return;
 +	}
-+	if (pw->pending || natt < 5)	/* idle: don't advance */
++	if (pw->pending)
++		return;
++	if (pw->applied0 != pw->want0 || pw->applied1 != pw->want1) {
++		/* Last apply failed: retry, and don't attribute samples. */
++		pw->pending = 1;
++		taskqueue_enqueue(taskqueue_thread, &sc->sc_pw_task);
++		return;
++	}
++	if (natt < 5)			/* idle: don't advance */
 +		return;
 +	pw->cnt++;
 +	if (pw->phase == 0) {
@@ -2536,9 +2796,58 @@
 +		return (error);
 +	/* "N" sets both cores, "N/M" core 0 and core 1 */
 +	pi = (int)strtol(buf, &ep, 10);
-+	pi1 = (*ep == '/') ? (int)strtol(ep + 1, NULL, 10) : pi;
++	if (ep == buf)
++		return (EINVAL);
++	if (*ep == '/') {
++		char *p = ep + 1;
++
++		pi1 = (int)strtol(p, &ep, 10);
++		if (ep == p)
++			return (EINVAL);
++	} else
++		pi1 = pi;
++	if (*ep != '\0')
++		return (EINVAL);
 +	BWN_LOCK(sc);
-+	error = bwn_nphy_set_txpi(sc->sc_curmac, pi, pi1, &u0, &u1);
++	/* The lock was dropped: the MAC may be gone after a failed switch. */
++	mac = sc->sc_curmac;
++	if (mac == NULL || mac->mac_phy.type != BWN_PHYTYPE_N)
++		error = ENXIO;
++	else
++		error = bwn_nphy_set_txpi(mac, pi, pi1, &u0, &u1);
++	BWN_UNLOCK(sc);
++	return (error);
++}
++
++/* Debug: N-PHY RX IQ compensation "a0 b0 a1 b1" (signed); writable. */
++static int
++bwn_sysctl_rxiq(SYSCTL_HANDLER_ARGS)
++{
++	struct bwn_softc *sc = arg1;
++	char buf[64], *p, *ep;
++	int16_t v[4];
++	int error, i;
++
++	BWN_LOCK(sc);
++	error = (sc->sc_curmac == NULL) ? ENXIO :
++	    bwn_nphy_rxiq_access(sc->sc_curmac, 0, v);
++	BWN_UNLOCK(sc);
++	if (error)
++		return (error);
++	snprintf(buf, sizeof(buf), "%d %d %d %d", v[0], v[1], v[2], v[3]);
++	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
++	if (error || req->newptr == NULL)
++		return (error);
++	for (i = 0, p = buf; i < 4; i++, p = ep) {
++		long x = strtol(p, &ep, 0);
++
++		if (ep == p || x < -32768 || x > 32767)
++			return (EINVAL);
++		v[i] = (int16_t)x;
++	}
++	BWN_LOCK(sc);
++	error = (sc->sc_curmac == NULL) ? ENXIO :
++	    bwn_nphy_rxiq_access(sc->sc_curmac, 1, v);
 +	BWN_UNLOCK(sc);
 +	return (error);
 +}
@@ -2740,6 +3049,42 @@
 +	return (0);
 +}
 +
++/*
++ * Take back the first nfrm subframes of an aggregate that were queued in the
++ * ring from the slot after slot0 on but not published (only the LAST
++ * subframe starts the transfer), and complete them as failed.
++ */
++static void
++bwn_dma_ampdu_unwind(struct bwn_dma_ring *dr, int slot0, int used0, int nfrm)
++{
++	struct bwn_dma *dma = &dr->dr_mac->mac_method.dma;
++	struct bwn_dmadesc_generic *desc;
++	struct bwn_dmadesc_meta *meta;
++	int k, slot = slot0;
++
++	BWN_ASSERT_LOCKED(dr->dr_mac->mac_sc);
++
++	for (k = 0; k < nfrm; k++) {
++		slot = bwn_dma_nextslot(dr, slot);
++		dr->getdesc(dr, slot, &desc, &meta);
++		KASSERT(meta->mt_txtype == BWN_DMADESC_METATYPE_HEADER,
++		    ("%s: slot %d is no header", __func__, slot));
++		bus_dmamap_unload(dr->dr_txring_dtag, meta->mt_dmap);
++		slot = bwn_dma_nextslot(dr, slot);
++		dr->getdesc(dr, slot, &desc, &meta);
++		KASSERT(meta->mt_txtype == BWN_DMADESC_METATYPE_BODY &&
++		    meta->mt_m != NULL, ("%s: slot %d is no body", __func__,
++		    slot));
++		bus_dmamap_unload(dma->txbuf_dtag, meta->mt_dmap);
++		ieee80211_tx_complete(meta->mt_ni, meta->mt_m, 1);
++		meta->mt_m = NULL;
++		meta->mt_ni = NULL;
++		meta->mt_ampdu = BWN_AMPDU_NONE;
++	}
++	dr->dr_curslot = slot0;
++	dr->dr_usedslot = used0;
++}
++
 +static void
 +bwn_tx_ampdu(struct bwn_softc *sc, struct ieee80211_node *ni, struct mbuf *m0)
 +{
@@ -2751,7 +3096,7 @@
 +	struct ieee80211_tx_ampdu *tap;
 +	uint32_t total, maxlen, l;
 +	uint8_t rate, rcidx = BWN_RC_NONE;
-+	int ac, tid, n = 1, i, maxfrm, error;
++	int ac, tid, n = 1, i, j, maxfrm, error, slot0, used0;
 +
 +	ac = M_WME_GETAC(m0);
 +	tid = ieee80211_gettid(mtod(m0, struct ieee80211_frame *));
@@ -2833,6 +3178,8 @@
 +			    M_SEQNO_GET(batch[n - 1]), BWN_MRETRY(batch[0]));
 +	}
 +
++	slot0 = dr->dr_curslot;
++	used0 = dr->dr_usedslot;
 +	for (i = 0; i < (n < 0 ? -n : n); i++) {
 +		if (n > 0)
 +			sc->sc_ampdu_pos = (i == 0) ? BWN_AMPDU_FIRST :
@@ -2841,14 +3188,26 @@
 +			sc->sc_ampdu_pos = BWN_AMPDU_NONE;
 +		error = bwn_tx_start(sc, ni, batch[i]);
 +		if (error != 0) {
++			/* bwn_tx_start() freed the mbuf; drop its node ref. */
 +			mac->mac_stats.tx_start_fail++;
 +			if_inc_counter(vap->iv_ifp, IFCOUNTER_OERRORS, 1);
 +			ieee80211_free_node(ni);
-+			if (n > 0 && i < n - 1) {
-+				/* make sure what was queued gets published */
-+				sc->sc_ampdu_pos = BWN_AMPDU_NONE;
-+				dr->start_transfer(dr,
-+				    bwn_dma_nextslot(dr, dr->dr_curslot));
++			if (n > 0) {
++				/*
++				 * The aggregate's length and count are
++				 * already in its first subframe and the
++				 * TX status is matched by its LAST mark:
++				 * never publish a partial aggregate.  Take
++				 * back what was queued and fail the rest.
++				 */
++				bwn_dma_ampdu_unwind(dr, slot0, used0, i);
++				for (j = i + 1; j < n; j++) {
++					if_inc_counter(vap->iv_ifp,
++					    IFCOUNTER_OERRORS, 1);
++					ieee80211_tx_complete(ni, batch[j], 1);
++				}
++				mac->mac_stats.tx_ampdu_unwind++;
++				break;
 +			}
 +		}
 +	}
@@ -3196,5 +3555,5 @@
 +	bwn_shm_write_2(mac, BWN_SHARED, 0x98, (sz[1] << 8) | sz[0]);
 +	bwn_shm_write_2(mac, BWN_SHARED, 0x9a, (sz[3] << 8) | sz[2]);
 +	bwn_shm_write_2(mac, BWN_SHARED, 0x9c, (sz[5] << 8) | sz[4]);
-+	device_printf(sc->sc_dev, "TX FIFOs resized (corerev %d)\n", rev);
++	BWN_VPRINTF(sc, "TX FIFOs resized (corerev %d)\n", rev);
 +}

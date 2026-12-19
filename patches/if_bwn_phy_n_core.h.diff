@@ -1,6 +1,35 @@
 --- a/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.h
 +++ b/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.h
-@@ -178,5 +178,8 @@
+@@ -33,6 +33,7 @@
+ 
+ struct bwn_mac;
+ 
++
+ enum b43_nphy_spur_avoid {
+ 	BWN_SPUR_AVOID_DISABLE,
+ 	BWN_SPUR_AVOID_AUTO,
+@@ -94,7 +95,20 @@
+ 	uint8_t idle_tssi_5g;
+ };
+ 
++/*
++ * Runtime TX gain index overrides of one radio (dev.bwn.N.txpi, TX power
++ * search, calibration).  Kept across bwn_nphy_op_prepare_structs(), which
++ * clears the rest of struct bwn_phy_n on every core init.
++ */
++struct bwn_nphy_txpi_state {
++	int force;		/* hw.bwn.nphy_txcal_pi during calibration */
++	int user[2];		/* dev.bwn.N.txpi, -1 = off */
++	int offset[2];		/* TX power search (if_bwn.c) */
++	int used[2];		/* last applied index, -1 = none yet */
++};
++
+ struct bwn_phy_n {
++	struct bwn_nphy_txpi_state txpi;
+ 	uint8_t antsel_type;
+ 	uint8_t cal_orig_pwr_idx[2];
+ 	uint8_t measure_hold;
+@@ -177,5 +191,8 @@
  extern	void bwn_nphy_op_switch_analog(struct bwn_mac *mac, bool on);
  extern	int bwn_nphy_op_switch_channel(struct bwn_mac *mac, unsigned int new_channel);
  extern	unsigned int bwn_nphy_op_get_default_chan(struct bwn_mac *mac);

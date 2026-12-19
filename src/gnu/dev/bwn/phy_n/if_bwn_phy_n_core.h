@@ -95,7 +95,20 @@ struct bwn_phy_n_pwr_ctl_info {
 	uint8_t idle_tssi_5g;
 };
 
+/*
+ * Runtime TX gain index overrides of one radio (dev.bwn.N.txpi, TX power
+ * search, calibration).  Kept across bwn_nphy_op_prepare_structs(), which
+ * clears the rest of struct bwn_phy_n on every core init.
+ */
+struct bwn_nphy_txpi_state {
+	int force;		/* hw.bwn.nphy_txcal_pi during calibration */
+	int user[2];		/* dev.bwn.N.txpi, -1 = off */
+	int offset[2];		/* TX power search (if_bwn.c) */
+	int used[2];		/* last applied index, -1 = none yet */
+};
+
 struct bwn_phy_n {
+	struct bwn_nphy_txpi_state txpi;
 	uint8_t antsel_type;
 	uint8_t cal_orig_pwr_idx[2];
 	uint8_t measure_hold;

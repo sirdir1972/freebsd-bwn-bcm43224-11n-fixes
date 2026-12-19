@@ -1103,8 +1103,10 @@ struct bwn_rc {
 #define	BWN_PW_LEVELS		(BWN_PW_NA * BWN_PW_NB)
 struct bwn_pw {
 	int			cur, home, phase, cnt, dir, pending;
-	int			want0, want1;
+	int			want0, want1;	/* requested offsets */
+	int			applied0, applied1; /* programmed, -1 = unknown */
 	u_int			switches;
+	u_int			apply_fail;
 	int			tp[BWN_PW_LEVELS];
 	int			valid[BWN_PW_LEVELS];
 	int			prob[BWN_PW_LEVELS][BWN_RC_MAXRATES];

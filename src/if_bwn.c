@@ -9269,6 +9269,16 @@ bwn_rc_update_stats(struct bwn_rc *rc)
  * BCM43224 tested its PA compresses ~10 dB earlier than core 0's.
  */
 #define	BWN_PW_DWELL	30	/* active 100 ms intervals on the home level */
+
+/* hw.bwn.pwstep, limited so the highest level stays within the 0-64 range
+ * of bwn_nphy_set_txpi_offset() on both cores. */
+static int
+bwn_pw_step(void)
+{
+
+	return (MAX(0, MIN(bwn_pwstep, 64 / (BWN_PW_NA - 1 + BWN_PW_NB - 1))));
+}
+
 #define	BWN_PW_PROBE	15	/* active intervals on a probed level */
 
 static void
@@ -9277,12 +9287,27 @@ bwn_pw_apply_task(void *arg, int npending)
 	struct bwn_softc *sc = arg;
 	struct bwn_mac *mac;
 
+	struct bwn_pw *pw = &sc->sc_pw;
+	int w0, w1;
+
 	BWN_LOCK(sc);
 	mac = sc->sc_curmac;
-	if (mac != NULL && mac->mac_phy.type == BWN_PHYTYPE_N)
-		(void)bwn_nphy_set_txpi_offset(mac, sc->sc_pw.want0,
-		    sc->sc_pw.want1);
-	sc->sc_pw.pending = 0;
+	w0 = pw->want0;
+	w1 = pw->want1;
+	if (mac != NULL && mac->mac_phy.type == BWN_PHYTYPE_N &&
+	    bwn_nphy_set_txpi_offset(mac, w0, w1) == 0) {
+		pw->applied0 = w0;
+		pw->applied1 = w1;
+		/* Rate statistics count from the moment the level is on air. */
+		memset(sc->sc_rc.att, 0, sizeof(sc->sc_rc.att));
+		memset(sc->sc_rc.succ, 0, sizeof(sc->sc_rc.succ));
+		pw->cnt = 0;
+	} else {
+		/* Unknown state: bwn_pw_update() retries and skips samples. */
+		pw->applied0 = pw->applied1 = -1;
+		pw->apply_fail++;
+	}
+	pw->pending = 0;
 	BWN_UNLOCK(sc);
 }
 
@@ -9300,8 +9325,8 @@ bwn_pw_set_level(struct bwn_softc *sc, int l)
 	memset(rc->succ, 0, sizeof(rc->succ));
 	pw->cur = l;
 	pw->cnt = 0;
-	pw->want0 = (l / BWN_PW_NB) * bwn_pwstep;
-	pw->want1 = (l / BWN_PW_NB + l % BWN_PW_NB) * bwn_pwstep;
+	pw->want0 = (l / BWN_PW_NB) * bwn_pw_step();
+	pw->want1 = (l / BWN_PW_NB + l % BWN_PW_NB) * bwn_pw_step();
 	pw->switches++;
 	if (!pw->pending) {
 		pw->pending = 1;
@@ -9325,7 +9350,7 @@ bwn_pw_reset(struct bwn_softc *sc)
 	    sc->sc_ic.ic_curchan != NULL &&
 	    IEEE80211_IS_CHAN_5GHZ(sc->sc_ic.ic_curchan)) {
 		pw->cur = pw->home = MIN(bwn_pwc1start, BWN_PW_NB - 1);
-		pw->want1 = pw->home * bwn_pwstep;
+		pw->want1 = pw->home * bwn_pw_step();
 	}
 	if ((w0 != pw->want0 || w1 != pw->want1) && !pw->pending) {
 		pw->pending = 1;
@@ -9347,7 +9372,15 @@ bwn_pw_update(struct bwn_softc *sc, int natt)
 			bwn_pw_reset(sc);
 		return;
 	}
-	if (pw->pending || natt < 5)	/* idle: don't advance */
+	if (pw->pending)
+		return;
+	if (pw->applied0 != pw->want0 || pw->applied1 != pw->want1) {
+		/* Last apply failed: retry, and don't attribute samples. */
+		pw->pending = 1;
+		taskqueue_enqueue(taskqueue_thread, &sc->sc_pw_task);
+		return;
+	}
+	if (natt < 5)			/* idle: don't advance */
 		return;
 	pw->cnt++;
 	if (pw->phase == 0) {
@@ -9481,9 +9514,25 @@ bwn_sysctl_txpi(SYSCTL_HANDLER_ARGS)
 		return (error);
 	/* "N" sets both cores, "N/M" core 0 and core 1 */
 	pi = (int)strtol(buf, &ep, 10);
-	pi1 = (*ep == '/') ? (int)strtol(ep + 1, NULL, 10) : pi;
+	if (ep == buf)
+		return (EINVAL);
+	if (*ep == '/') {
+		char *p = ep + 1;
+
+		pi1 = (int)strtol(p, &ep, 10);
+		if (ep == p)
+			return (EINVAL);
+	} else
+		pi1 = pi;
+	if (*ep != '\0')
+		return (EINVAL);
 	BWN_LOCK(sc);
-	error = bwn_nphy_set_txpi(sc->sc_curmac, pi, pi1, &u0, &u1);
+	/* The lock was dropped: the MAC may be gone after a failed switch. */
+	mac = sc->sc_curmac;
+	if (mac == NULL || mac->mac_phy.type != BWN_PHYTYPE_N)
+		error = ENXIO;
+	else
+		error = bwn_nphy_set_txpi(mac, pi, pi1, &u0, &u1);
 	BWN_UNLOCK(sc);
 	return (error);
 }

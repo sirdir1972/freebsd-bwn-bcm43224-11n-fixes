@@ -1,0 +1,11 @@
+--- a/sys/dev/bwn/if_bwn_cordic.h
++++ b/sys/dev/bwn/if_bwn_cordic.h
+@@ -55,7 +55,7 @@
+ 	uint8_t i;
+ 	int32_t tmp;
+ 	int8_t signx = 1;
+-	uint32_t angle = 0;
++	int32_t angle = 0;
+ 	struct bwn_c32 ret = { .i = 39797, .q = 0, };
+ 
+ 	while (theta > (180 << 16))

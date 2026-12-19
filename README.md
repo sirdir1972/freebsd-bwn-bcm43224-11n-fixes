@@ -200,8 +200,16 @@ used as the reference.
     passed the check, was handed up with `m_len` past the end of the cluster,
     and the slot with its tail was parsed as a frame of its own. The drop path
     for longer frames also skipped one ring slot. Reported by FreeBSD's
-    post-commit LLM review; the same fix went upstream. Tested with 1024-byte
+    post-commit LLM review; the same fix was sent upstream. Tested with 1024-byte
     test buffers (82 split frames dropped cleanly, small frames unaffected).
+23. **Review fixes (TX power state and sysctl).** The runtime TX gain index
+    overrides and the power search offsets were module globals, shared by all
+    cards; they are now per radio (`struct bwn_phy_n`, kept across core
+    re-inits). The power search stores a level as applied only after it was
+    programmed: a failed apply is retried and its samples are not counted,
+    and `hw.bwn.pwstep` is limited so the highest level stays within the
+    0–64 range. `dev.bwn.0.txpi` re-checks the MAC after re-taking the lock
+    and rejects malformed input (`/5`, `5x`).
 
 ## Roaming between access points (wpa_supplicant)
 
@@ -281,20 +289,6 @@ scan, so shorten that: `scanvalid 15` in `ifconfig_wlan0`
   (in b43 either).
 - Many tunables and debug sysctls left in from the analysis; needs cleanup
   before upstreaming.
-- After suspend/resume (S3) the card no longer delivers interrupts: TX
-  frames stay in the ring, authentication times out and only
-  `bwn0: device timeout` appears. Reloading the driver fixes it. Workaround:
-  `tools/resume/bwn_resume.rc` reloads `if_bwn` on resume
-  (`install -m 555 tools/resume/bwn_resume.rc /usr/local/etc/rc.d/bwn_resume`,
-  `sysrc bwn_resume_enable=YES`). `/etc/rc.resume` runs as a child of devd and
-  the reload stops devd, so the script does the work in a detached process:
-  run inline, stopping devd killed it half-way and left the system without
-  devd (no input hotplug in X: keyboard and trackpad dead after resume).
-  Not bwn, but on the same MacBook Air: the trackpad (bcm5974) also stays
-  dead after resume; `tools/resume/bcm5974_resume.rc` reloads it 8 s after
-  resume (`sysrc bcm5974_resume_enable=YES`).
-  Tested with a real suspend: WLAN back 7 s after resume. The cause in the
-  driver (resume path) is not found yet.
 
 ## Build and install
 
@@ -323,8 +317,15 @@ create_args_wlan0="country DE"     # your country, needed for 5 GHz channels
 ifconfig_wlan0="WPA DHCP ht ampdurx"
 ```
 
-Alternatively, apply the patches in `patches/` to `/usr/src` (paths are
-relative to the source root: `cd /usr/src && patch -p1 < …`).
+Alternatively, apply the patches in `patches/` to an unmodified
+FreeBSD 15.1-RELEASE source tree (made against `releng/15.1` at `3eb35a58c`;
+paths are relative to the source root: `cd /usr/src && patch -p1 < …`).
+They change six files: `sys/dev/bwn/if_bwn.c`, `if_bwnreg.h`, `if_bwnvar.h`,
+`if_bwn_cordic.h` and `sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.{c,h}`.
+`tools/check-patches.sh <clean source root>` applies them to a copy and
+checks that the result is byte for byte the same as `src/` (in `src/` the
+headers sit in `dev/bwn/` and `gnu/dev/bwn/phy_n/`, so the build picks them
+up before the ones in `/usr/src`).
 
 To reload the module without rebooting (e.g. after changing a tunable with
 `kenv`), see `tools/reload.sh`. Note that `kldload if_bwn` without a path

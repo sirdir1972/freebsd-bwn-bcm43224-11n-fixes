@@ -46,7 +46,7 @@
  	0)
  
  struct bwn_tx_radiotap_header {
-@@ -585,12 +596,60 @@
+@@ -585,12 +596,61 @@
  	u_int16_t			wt_chan_flags;
  	u_int8_t			wt_txpower;
  	u_int8_t			wt_antenna;
@@ -66,6 +66,7 @@
 +	uint64_t			tx_enqueue_fail;
 +	uint64_t			tx_crypto_fail;
 +	uint64_t			tx_start_fail;
++	uint64_t			tx_ampdu_unwind;
 +	uint64_t			tx_hdr_fail;
 +	uint64_t			tx_protection_nomem;
 +	uint64_t			tx_dma_header_map_fail;
@@ -107,7 +108,7 @@
  };
  
  /* Noise Calculation (Link Quality) */
-@@ -609,6 +668,9 @@
+@@ -609,6 +669,9 @@
  #define	BWN_DMADESC_METATYPE_HEADER	0
  #define	BWN_DMADESC_METATYPE_BODY	1
  	uint8_t				mt_islast;
@@ -117,7 +118,7 @@
  };
  
  #define	BWN_DMAINTR_FATALMASK	\
-@@ -946,8 +1008,12 @@
+@@ -946,8 +1009,13 @@
  	struct bwn_noise		mac_noise;
  	struct bwn_phy			mac_phy;
  	struct bwn_stats		mac_stats;
@@ -127,10 +128,11 @@
 +	/* written by the interrupt filter, consumed by bwn_intrtask */
 +	volatile uint32_t		mac_reason_intr_pend;
 +	volatile uint32_t		mac_reason_pend[6];
++	int				mac_fw_announced; /* firmware printed once */
  	uint32_t			mac_intr_mask;
  	int				mac_suspended;
  
-@@ -964,6 +1030,9 @@
+@@ -964,6 +1032,9 @@
  	struct bwn_key			mac_key[58];
  
  	unsigned int			mac_task_state;
@@ -140,7 +142,7 @@
  	struct task			mac_intrtask;
  	struct task			mac_hwreset;
  	struct task			mac_txpower;
-@@ -1012,6 +1081,33 @@
+@@ -1012,6 +1083,35 @@
  	BWN_QUIRK_NODMA			= (1<<1),
  };
  
@@ -164,8 +166,10 @@
 +#define	BWN_PW_LEVELS		(BWN_PW_NA * BWN_PW_NB)
 +struct bwn_pw {
 +	int			cur, home, phase, cnt, dir, pending;
-+	int			want0, want1;
++	int			want0, want1;	/* requested offsets */
++	int			applied0, applied1; /* programmed, -1 = unknown */
 +	u_int			switches;
++	u_int			apply_fail;
 +	int			tp[BWN_PW_LEVELS];
 +	int			valid[BWN_PW_LEVELS];
 +	int			prob[BWN_PW_LEVELS][BWN_RC_MAXRATES];
@@ -174,7 +178,7 @@
  struct bwn_softc {
  	device_t			sc_dev;
  	struct bhnd_board_info		sc_board_info;
-@@ -1056,6 +1152,24 @@
+@@ -1056,6 +1156,24 @@
  
  	int				sc_rx_rate;
  	int				sc_tx_rate;
@@ -199,7 +203,7 @@
  
  	int				sc_led_blinking;
  	int				sc_led_ticks;
-@@ -1105,6 +1219,8 @@
+@@ -1105,6 +1223,8 @@
  {
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
  
@@ -208,7 +212,7 @@
  	return !! (IEEE80211_IS_CHAN_HT40(ic->ic_curchan));
  }
  
-@@ -1113,7 +1229,11 @@
+@@ -1113,7 +1233,11 @@
  {
  
  	struct ieee80211com *ic = &mac->mac_sc->sc_ic;
@@ -221,7 +225,7 @@
  	return ic->ic_curchan->ic_freq;
  }
  
-@@ -1121,7 +1241,10 @@
+@@ -1121,7 +1245,10 @@
  bwn_get_chan_centre_freq(struct bwn_mac *mac, struct ieee80211_channel *chan)
  {
  
@@ -233,3 +237,18 @@
  	return chan->ic_freq;
  }
  
+@@ -1174,4 +1301,14 @@
+ 	return c->ic_maxpower / 2;
+ }
+ 
++/*
++ * Diagnostic messages (board/SPROM/PLL/calibration details, printed on every
++ * PHY init): only with hw.bwn.verbose=1, so a normal boot stays quiet.
++ */
++extern int bwn_verbose;
++#define	BWN_VPRINTF(sc, ...) do {					\
++	if (bwn_verbose)						\
++		device_printf((sc)->sc_dev, __VA_ARGS__);		\
++} while (0)
++
+ #endif	/* !_IF_BWNVAR_H */

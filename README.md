@@ -210,6 +210,11 @@ used as the reference.
     and `hw.bwn.pwstep` is limited so the highest level stays within the
     0–64 range. `dev.bwn.0.txpi` re-checks the MAC after re-taking the lock
     and rejects malformed input (`/5`, `5x`).
+    On detach the BAR, power search, HW reset and TX power tasks are now
+    drained before the DMA rings and the PHY state are freed (the power
+    search task used the N-PHY state that `bwn_phy_detach()` frees), and the
+    BAR and power search tasks are not queued again once the device is going
+    away. Tested by unloading the module five times during an iperf3 upload.
 
 ## Roaming between access points (wpa_supplicant)
 

@@ -1088,16 +1088,23 @@ bwn_detach(device_t dev)
 		BWN_LOCK(sc);
 		bwn_stop(sc);
 		BWN_UNLOCK(sc);
+		/*
+		 * Let the tasks finish before the DMA rings and the PHY state
+		 * go away: the TX power search task uses the N-PHY state that
+		 * bwn_phy_detach() frees without the lock.  With
+		 * BWN_FLAG_INVALID set (seen under the lock since bwn_stop())
+		 * the BAR and power search tasks are not queued again.
+		 */
+		taskqueue_drain(taskqueue_thread, &sc->sc_pw_task);
+		taskqueue_drain(taskqueue_thread, &sc->sc_bar_task);
+		ieee80211_draintask(ic, &mac->mac_hwreset);
+		ieee80211_draintask(ic, &mac->mac_txpower);
 		bwn_dma_free(mac);
 		callout_drain(&sc->sc_led_blink_ch);
 		callout_drain(&sc->sc_rfswitch_ch);
 		callout_drain(&sc->sc_task_ch);
 		callout_drain(&sc->sc_watchdog_ch);
 		bwn_phy_detach(mac);
-		ieee80211_draintask(ic, &mac->mac_hwreset);
-		ieee80211_draintask(ic, &mac->mac_txpower);
-		taskqueue_drain(taskqueue_thread, &sc->sc_bar_task);
-		taskqueue_drain(taskqueue_thread, &sc->sc_pw_task);
 		BWN_LOCK(sc);
 		while (sc->sc_nbar > 0) {
 			sc->sc_nbar--;
@@ -9291,6 +9298,11 @@ bwn_pw_apply_task(void *arg, int npending)
 	int w0, w1;
 
 	BWN_LOCK(sc);
+	if (sc->sc_flags & BWN_FLAG_INVALID) {
+		pw->pending = 0;
+		BWN_UNLOCK(sc);
+		return;
+	}
 	mac = sc->sc_curmac;
 	w0 = pw->want0;
 	w1 = pw->want1;
@@ -9311,6 +9323,18 @@ bwn_pw_apply_task(void *arg, int npending)
 	BWN_UNLOCK(sc);
 }
 
+/* Queue the apply task, unless the device is going away (bwn_detach()). */
+static void
+bwn_pw_kick(struct bwn_softc *sc)
+{
+
+	BWN_ASSERT_LOCKED(sc);
+	if (sc->sc_flags & BWN_FLAG_INVALID)
+		return;
+	sc->sc_pw.pending = 1;
+	taskqueue_enqueue(taskqueue_thread, &sc->sc_pw_task);
+}
+
 static void
 bwn_pw_set_level(struct bwn_softc *sc, int l)
 {
@@ -9329,8 +9353,7 @@ bwn_pw_set_level(struct bwn_softc *sc, int l)
 	pw->want1 = (l / BWN_PW_NB + l % BWN_PW_NB) * bwn_pw_step();
 	pw->switches++;
 	if (!pw->pending) {
-		pw->pending = 1;
-		taskqueue_enqueue(taskqueue_thread, &sc->sc_pw_task);
+		bwn_pw_kick(sc);
 	}
 }
 
@@ -9353,8 +9376,7 @@ bwn_pw_reset(struct bwn_softc *sc)
 		pw->want1 = pw->home * bwn_pw_step();
 	}
 	if ((w0 != pw->want0 || w1 != pw->want1) && !pw->pending) {
-		pw->pending = 1;
-		taskqueue_enqueue(taskqueue_thread, &sc->sc_pw_task);
+		bwn_pw_kick(sc);
 	}
 }
 
@@ -9376,8 +9398,7 @@ bwn_pw_update(struct bwn_softc *sc, int natt)
 		return;
 	if (pw->applied0 != pw->want0 || pw->applied1 != pw->want1) {
 		/* Last apply failed: retry, and don't attribute samples. */
-		pw->pending = 1;
-		taskqueue_enqueue(taskqueue_thread, &sc->sc_pw_task);
+		bwn_pw_kick(sc);
 		return;
 	}
 	if (natt < 5)			/* idle: don't advance */
@@ -10059,7 +10080,7 @@ bwn_queue_bar(struct bwn_softc *sc, struct ieee80211_node *ni, int tid,
 			return;
 		}
 	}
-	if (sc->sc_nbar >= BWN_MAX_BAR)
+	if (sc->sc_nbar >= BWN_MAX_BAR || (sc->sc_flags & BWN_FLAG_INVALID))
 		return;
 	sc->sc_bar[sc->sc_nbar].ni = ieee80211_ref_node(ni);
 	sc->sc_bar[sc->sc_nbar].tid = tid;

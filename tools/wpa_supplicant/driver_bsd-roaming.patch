@@ -75,7 +75,7 @@
  			wpa_supplicant_event(drv->ctx, EVENT_SCAN_RESULTS,
  					     NULL);
  			break;
-@@ -1386,6 +1435,44 @@
+@@ -1386,6 +1435,51 @@
  	mlme.im_ssid_len = params->ssid_len;
  	if (params->bssid != NULL)
  		os_memcpy(mlme.im_macaddr, params->bssid, IEEE80211_ADDR_LEN);
@@ -109,6 +109,13 @@
 +					break;
 +				os_sleep(0, 2000);
 +			}
++			/*
++			 * iv_state leaves RUN in the state task before the
++			 * new state handler reads iv_roaming; switching back
++			 * right away often won that race, and no AUTH request
++			 * went out.  Give the handler time to run.
++			 */
++			os_sleep(0, 100000);
 +			set80211param(drv, IEEE80211_IOC_ROAMING,
 +			    IEEE80211_ROAMING_MANUAL);
 +			roamed = 1;
@@ -120,7 +127,7 @@
  	if (set80211var(drv, IEEE80211_IOC_MLME, &mlme, sizeof(mlme)) < 0)
  		return -1;
  	return ret;
-@@ -1446,8 +1533,13 @@
+@@ -1446,8 +1540,13 @@
  			  sr.sr_ssid[i].len);
  	}
  
@@ -136,7 +143,7 @@
  #else /* IEEE80211_IOC_SCAN_MAX_SSID */
  	/* set desired ssid before scan */
  	if (bsd_set_ssid(drv, params->ssids[0].ssid,
-@@ -1745,6 +1837,8 @@
+@@ -1745,6 +1844,8 @@
  {
  	struct bsd_driver_data *drv = priv;
  

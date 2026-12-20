@@ -1,0 +1,90 @@
+net80211: accept a lower retransmitted association response
+
+ieee80211_check_rxseq() drops a frame with the Retry bit set whose
+sequence number is less than or equal to the last one seen from that
+node.  In a radiotap capture of a failed roam the AP answered the
+authentication with sequence number 1485 and then sent a successful
+association response with sequence number 0, which we only saw as a
+retransmit; the station timed out in ASSOC.  This is consistent with
+the duplicate filter dropping it (wlanstat counted 35 "rx discard 'cuz
+dup" by then), and the drop reproduces in isolation; the capture alone
+does not show the kernel's decision for that frame.
+
+For a station in ASSOC, accept a retransmitted (re)association
+response whose sequence number (not counting the fragment number) is
+below the last one seen, and record it like any accepted frame, so
+that an immediate identical retry is dropped.  Equal and higher
+sequence numbers, the 4095 wraparound case, all other frames and
+states are unchanged.
+
+Request for comments: management and non-QoS data share the
+duplicate history (IEEE80211_NONQOS_TID).  A join from a scan entry
+(ieee80211_sta_join()) starts with a new, zeroed node, but auto
+roaming recovery after a beacon miss or a deauth/disassoc from the AP
+keeps the existing node.  There the recorded value moves backwards
+and a later retransmit of already seen non-QoS data can pass the
+filter (shown in an isolated test; neither duplicate delivery above
+it nor a regression on hardware was observed).  The exception is also
+not tied to this exchange: a unicast probe response between two
+copies replaces the recorded value, and the same retry is accepted
+again.  Would you prefer separate history for management frames, or
+a narrower exception for the observed join?
+
+Tested on:	BCM43224 (bwn), 16.0-CURRENT main-n292976-50c93d387503.
+		An earlier, broader version of this change (all
+		management frames in AUTH/ASSOC) went through 36 roams
+		without an ASSOC failure; without it 1 of 6 failed with
+		an ASSOC timeout after the AUTH response (no capture of
+		that one).  This version, with the next change and
+		unmodified wpa_supplicant 2.12: 6 of 6 roams from a
+		5 GHz to a 2.4 GHz BSS (no roam needed the exception,
+		which cannot be induced on demand).  The sequence cases
+		(lower response, immediate repeat, equal number with
+		another fragment, higher and wrapped numbers, two
+		identical AUTH retries, retained node after an AP
+		disassoc) were checked in an isolated harness.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+---
+ sys/net80211/ieee80211_input.h | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/sys/net80211/ieee80211_input.h b/sys/net80211/ieee80211_input.h
+index 21dc55920..fd87f2d23 100644
+--- a/sys/net80211/ieee80211_input.h
++++ b/sys/net80211/ieee80211_input.h
+@@ -262,6 +262,33 @@ ieee80211_check_rxseq(struct ieee80211_node *ni, struct ieee80211_frame *wh,
+ 		goto ok;
+ 	}
+ 
++	/*
++	 * A station waiting for the association response: accept a
++	 * retransmitted (re)association response even if its sequence
++	 * number is below the last one seen.  Some APs number management
++	 * frames independently of the frames before them (seen: a
++	 * successful association response with sequence number 0 right
++	 * after an authentication response with 1485); when the first
++	 * copy is lost, the association would otherwise time out although
++	 * the AP accepted it.  Record it like any accepted frame, so that
++	 * an immediate identical retry is dropped as before.
++	 *
++	 * NB: the history is shared with non-QoS data
++	 * (IEEE80211_NONQOS_TID).  A join from a scan entry starts with a
++	 * new, zeroed node, but auto roaming recovery after a beacon miss
++	 * or a deauth/disassoc from the AP keeps the node; there the
++	 * recorded value moves back and a later retransmit of already seen
++	 * non-QoS data can pass this check.
++	 */
++	if (type == IEEE80211_FC0_TYPE_MGT &&
++	    vap->iv_opmode == IEEE80211_M_STA &&
++	    vap->iv_state == IEEE80211_S_ASSOC &&
++	    (subtype == IEEE80211_FC0_SUBTYPE_ASSOC_RESP ||
++	    subtype == IEEE80211_FC0_SUBTYPE_REASSOC_RESP) &&
++	    (wh->i_fc[1] & IEEE80211_FC1_RETRY) &&
++	    SEQNO(rxseq) < SEQNO(ni->ni_rxseqs[tid]))
++		goto ok;
++
+ 	/*
+ 	 * At this point we assume that retransmitted seq/frag numbers below
+ 	 * the current can simply be eliminated.

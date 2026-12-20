@@ -1,0 +1,99 @@
+net80211: send AUTH/REASSOC for a join requested in RUN with manual roaming
+
+A join to another BSS while in RUN (ieee80211_sta_join1(), e.g. an
+IEEE80211_MLME_ASSOC request from wpa_supplicant roaming within an ESS)
+moves the station RUN -> AUTH "as if deauthenticated", with the DEAUTH
+subtype and no reason code as argument.  sta_newstate() only sends the
+AUTH request in that case when iv_roaming is AUTO.  wpa_supplicant runs
+with IEEE80211_ROAMING_MANUAL, so the request never went out and every
+roam ended in an authentication timeout.  The same applies to
+RUN -> ASSOC with argument 1 for a join to the current BSS (REASSOC).
+
+With manual roaming, send the request for these locally requested
+joins too.  For device controlled (IEEE80211_ROAMING_DEVICE) and auto
+roaming the decision in RUN is unchanged, and so is the handling of a
+received disassoc (argument 0).
+
+A received deauth carries its reason code in the argument.  Reason 0
+is reserved, and sta_authretry() already uses it to mean a locally
+requested join; map a received deauth with reason 0 to
+IEEE80211_REASON_UNSPECIFIED so the two cannot be confused.  This also
+changes what a received reason-0 deauth does in AUTH/ASSOC, in every
+roaming mode: it now takes the failure path of sta_authretry() instead
+of being treated as an MLME join (one more AUTH request).
+
+Tested on:	BCM43224 (bwn), 16.0-CURRENT main-n292976-50c93d387503,
+		with an earlier revision of this and the next change
+		(same behaviour for these roams), one kernel per boot,
+		roams 5 GHz <-> 2.4 GHz within one ESS with a
+		wpa_supplicant 2.12 that ignores the DISASSOC of the
+		old BSS during a roam (and also carries media-mode and
+		scan-timeout fixes): without this
+		change 0 of 8 (the radiotap capture shows no AUTH
+		request to the target in any of them), with it 5 of 6,
+		with it and the next change 13 of 14, plus 8 of 8
+		between two 5 GHz BSSes.  With both changes every
+		failure classified so far was at AUTH.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+---
+ sys/net80211/ieee80211_sta.c | 31 +++++++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/sys/net80211/ieee80211_sta.c b/sys/net80211/ieee80211_sta.c
+index 36dacc7da..05987b418 100644
+--- a/sys/net80211/ieee80211_sta.c
++++ b/sys/net80211/ieee80211_sta.c
+@@ -364,7 +364,18 @@ sta_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
+ 				break;
+ 			case IEEE80211_FC0_SUBTYPE_DEAUTH:
+ 				ieee80211_sta_leave(ni);
+-				if (vap->iv_roaming == IEEE80211_ROAMING_AUTO) {
++				/*
++				 * Reason 0 is a join to another BSS requested
++				 * while in RUN (ieee80211_sta_join1()), e.g.
++				 * by wpa_supplicant roaming; a received deauth
++				 * always has a non-zero reason (see
++				 * sta_recv_mgmt()).  With manual roaming the
++				 * application asked for that join, so send
++				 * the request as with auto roaming.
++				 */
++				if (vap->iv_roaming == IEEE80211_ROAMING_AUTO ||
++				    (vap->iv_roaming == IEEE80211_ROAMING_MANUAL &&
++				    (arg >> 8) == 0)) {
+ 					/* try to reauth */
+ 					IEEE80211_SEND_MGMT(ni,
+ 					    IEEE80211_FC0_SUBTYPE_AUTH, 1);
+@@ -386,7 +397,16 @@ sta_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
+ 		case IEEE80211_S_SLEEP:		/* cannot happen */
+ 		case IEEE80211_S_RUN:
+ 			ieee80211_sta_leave(ni);
+-			if (vap->iv_roaming == IEEE80211_ROAMING_AUTO) {
++			/*
++			 * arg 0: disassoc received from the AP.  arg 1:
++			 * reassociation after beacon miss (auto roaming
++			 * only) or a join to the current BSS requested while
++			 * in RUN (ieee80211_sta_join1()); with manual roaming
++			 * the application asked for the latter.
++			 */
++			if (vap->iv_roaming == IEEE80211_ROAMING_AUTO ||
++			    (vap->iv_roaming == IEEE80211_ROAMING_MANUAL &&
++			    arg == 1)) {
+ 				IEEE80211_SEND_MGMT(ni, arg ?
+ 				    IEEE80211_FC0_SUBTYPE_REASSOC_REQ :
+ 				    IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
+@@ -1980,6 +2000,13 @@ sta_recv_mgmt(struct ieee80211_node *ni, struct mbuf *m0, int subtype,
+ 		IEEE80211_NOTE(vap, IEEE80211_MSG_AUTH, ni,
+ 		    "recv deauthenticate (reason: %d (%s))", reason,
+ 		    ieee80211_reason_to_string(reason));
++		/*
++		 * Reason 0 is reserved; internally it marks a locally
++		 * requested join (see sta_authretry() and sta_newstate()),
++		 * so do not pass it on for a received frame.
++		 */
++		if (reason == 0)
++			reason = IEEE80211_REASON_UNSPECIFIED;
+ 		ieee80211_new_state(vap, IEEE80211_S_AUTH,
+ 		    (reason << 8) | IEEE80211_FC0_SUBTYPE_DEAUTH);
+ 		break;

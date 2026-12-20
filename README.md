@@ -274,7 +274,8 @@ wpa_supplicant abort the roam.
 `tools/wpa_supplicant/driver_bsd-roaming.patch` (against
 `/usr/src/contrib/wpa`) works around both in wpa_supplicant's BSD driver:
 roaming is switched to `AUTO` only for the join and back to `MANUAL` once
-the old BSS is left, and that one leave notification is ignored. The
+the old BSS is left (plus 100 ms, see below), and that one leave
+notification is ignored. The
 notification carries no address, so only the first one after the roam
 request, before the new association and within 2 s, is ignored; a
 disconnect after the new association is always reported.
@@ -282,8 +283,48 @@ It also adds a scan timeout (15 s): net80211 does not send the scan-complete
 event for a scan that was interrupted by traffic, and wpa_supplicant then
 refused every further scan with `FAIL-BUSY` (so no more roaming).
 With it a roam takes about 1 s (driven by the test script), and an automatic
-roam after a scan completed in about 25 ms. The proper fix belongs in net80211
-(`sta_newstate()`, RUN → AUTH case).
+roam after a scan completed in about 25 ms.
+
+The switch back to `MANUAL` used to happen as soon as the link went down. But
+net80211 changes its state before the new-state handler reads the roaming
+mode, so the switch often came too early and still no AUTH frame went out
+(in a radiotap capture of a failed roam there was no AUTH to the target). The
+patch now waits another 100 ms. Tested on 16.0-CURRENT with the unpatched
+kernel: 4 of 6 roams with 90 s pauses; the capture of one of the two
+failures shows the next problem, which userland cannot work around.
+
+A second net80211 problem: one of our APs sends its association response with
+sequence number 0 right after an authentication response with 1485. When the
+first copy is lost, net80211's duplicate filter drops the retransmit (Retry set,
+"lower" sequence number), and the association times out although the AP
+accepted it (`wlanstat`: "rx discard 'cuz dup").
+
+### Proposed net80211 fixes (`tools/net80211/`)
+
+Three patches against FreeBSD main (16.0-CURRENT), proposed upstream, not
+committed in FreeBSD yet:
+
+- `0001` sends the AUTH/REASSOC request for a join that the application
+  requested while in RUN with `MANUAL` roaming. This is the actual fix for the
+  first problem; with it the `AUTO` switch in the wpa patch is not needed.
+- `0002` (RFC) accepts a retransmitted (re)association response with a lower
+  sequence number while associating. Open question for upstream: management
+  and non-QoS data share the duplicate history.
+- `0003` (RFC) does not report a disassociation for such a join (only the link
+  goes down), so an *unmodified* wpa_supplicant no longer aborts the roam.
+  Open question: on a failed join userland then only notices via its own
+  timeout.
+
+Tested on 16.0-CURRENT (main-n292976-50c93d387503 plus the patches, one kernel
+per boot), directed roams 5 GHz → 2.4 GHz with the base wpa_supplicant 2.12,
+counting only attempts where the join request reached the kernel: all three
+patches 6/6 in each of four boots (earlier revisions of 0002 in the first
+three, the current one in the last), 0001+0002 only 3/6 (the disassociation
+race). None of these roams needed the 0002 exception; that case was checked in
+an isolated test.
+Unpatched kernel with a wpa_supplicant without the `AUTO` switch: 0/8, no AUTH
+in the capture. Build: apply to `/usr/src`, then `make buildkernel
+installkernel` as usual.
 
 `tools/wpa_supplicant/driver_bsd-mediaopt.patch` (apply after the roaming
 patch) fixes the band getting stuck: while associated, net80211 reports the
@@ -301,10 +342,13 @@ cd /usr/src && patch -p1 < .../tools/wpa_supplicant/driver_bsd-roaming.patch
 patch -p1 < .../tools/wpa_supplicant/driver_bsd-mediaopt.patch
 cd usr.sbin/wpa && make && sudo install -m 555 \
   /usr/obj/usr/src/amd64.amd64/usr.sbin/wpa/wpa_supplicant/wpa_supplicant \
-  /usr/sbin/wpa_supplicant
+  /usr/local/sbin/wpa_supplicant
+sudo sysrc wpa_supplicant_program=/usr/local/sbin/wpa_supplicant
 ```
 
-(`freebsd-update` will replace the binary again.)
+Installing to `/usr/local/sbin` keeps the patched binary when
+`freebsd-update` or a pkgbase upgrade (`FreeBSD-wpa`) replaces
+`/usr/sbin/wpa_supplicant`.
 
 FreeBSD's wpa_supplicant is built without `bgscan`, so it never scans while
 connected and never looks for a better AP. `tools/roam/bwn_roamd` (with

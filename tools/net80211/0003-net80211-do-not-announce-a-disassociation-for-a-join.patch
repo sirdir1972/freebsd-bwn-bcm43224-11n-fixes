@@ -1,0 +1,117 @@
+net80211: do not announce a disassociation for a join requested in RUN
+
+For a join requested by the application while in RUN (manual roaming,
+see the previous changes), sta_newstate() calls ieee80211_sta_leave(),
+which sends RTM_IEEE80211_DISASSOC.  wpa_supplicant's BSD driver turns
+that into EVENT_DISASSOC while it waits for the association with the
+target: it reports a lost connection, puts the target on its ignore
+list and starts a new connection attempt, which races with the
+ongoing join.
+
+In this case only take the link down (new ieee80211_notify_node_roam())
+and let the application wait for RTM_IEEE80211_ASSOC/REASSOC.
+Disassociations and deauthentications received from the AP, and auto
+roaming, still use ieee80211_sta_leave().
+
+Request for comments: if the join fails (AUTH/ASSOC timeout, rejection)
+the station goes to SCAN without any DISASSOC message.  We expect
+wpa_supplicant to notice through its own authentication timeout
+(10 s); this failure path was not observed on hardware, only in an
+isolated test of net80211's state handling.  Should net80211 instead
+defer the DISASSOC until the join fails?  This also covers joins to a
+different SSID.
+
+Tested on:	BCM43224 (bwn), 16.0-CURRENT main-n292976-50c93d387503,
+		previous revision of the series (this change identical),
+		unmodified wpa_supplicant 2.12 from base, roams from a
+		5 GHz to a 2.4 GHz BSS, same preparation before each
+		attempt, boots alternating: with this change 6 of 6 and
+		6 of 6, without it 3 of 6 (each failure: the DISASSOC
+		race, reconnected after 36 s).  The failure path of this
+		change was not exercised (no failed roam).  With the
+		current series the same test gave 6 of 6.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+---
+ sys/net80211/ieee80211_freebsd.c | 19 +++++++++++++++++++
+ sys/net80211/ieee80211_proto.h   |  1 +
+ sys/net80211/ieee80211_sta.c     | 16 ++++++++++++++--
+ 3 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/sys/net80211/ieee80211_freebsd.c b/sys/net80211/ieee80211_freebsd.c
+index 741ec4886..a60ce3ccc 100644
+--- a/sys/net80211/ieee80211_freebsd.c
++++ b/sys/net80211/ieee80211_freebsd.c
+@@ -867,6 +867,25 @@ ieee80211_notify_node_leave(struct ieee80211_node *ni)
+ 	CURVNET_RESTORE();
+ }
+ 
++/*
++ * The station leaves its BSS for a join the application requested
++ * (manual roaming): take the link down, but do not announce a
++ * disassociation.  The application waits for the (re)association
++ * with the new BSS; a DISASSOC message would make it treat the roam
++ * as a lost connection (wpa_supplicant then gives up on the target).
++ */
++void
++ieee80211_notify_node_roam(struct ieee80211_node *ni)
++{
++	struct ieee80211vap *vap = ni->ni_vap;
++	struct ifnet *ifp = vap->iv_ifp;
++
++	CURVNET_SET_QUIET(ifp->if_vnet);
++	IEEE80211_NOTE(vap, IEEE80211_MSG_NODE, ni, "%s", "bss roam");
++	if_link_state_change(ifp, LINK_STATE_DOWN);
++	CURVNET_RESTORE();
++}
++
+ void
+ ieee80211_notify_scan_done(struct ieee80211vap *vap)
+ {
+diff --git a/sys/net80211/ieee80211_proto.h b/sys/net80211/ieee80211_proto.h
+index 32745264b..35a65f763 100644
+--- a/sys/net80211/ieee80211_proto.h
++++ b/sys/net80211/ieee80211_proto.h
+@@ -444,6 +444,7 @@ void	ieee80211_cac_completeswitch(struct ieee80211vap *);
+  */
+ void	ieee80211_notify_node_join(struct ieee80211_node *, int newassoc);
+ void	ieee80211_notify_node_leave(struct ieee80211_node *);
++void	ieee80211_notify_node_roam(struct ieee80211_node *);
+ void	ieee80211_notify_scan_done(struct ieee80211vap *);
+ void	ieee80211_notify_wds_discover(struct ieee80211_node *);
+ void	ieee80211_notify_csa(struct ieee80211com *,
+diff --git a/sys/net80211/ieee80211_sta.c b/sys/net80211/ieee80211_sta.c
+index 05987b418..930a6a7e6 100644
+--- a/sys/net80211/ieee80211_sta.c
++++ b/sys/net80211/ieee80211_sta.c
+@@ -363,7 +363,13 @@ sta_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
+ 				vap->iv_state = IEEE80211_S_RUN; /* stay RUN */
+ 				break;
+ 			case IEEE80211_FC0_SUBTYPE_DEAUTH:
+-				ieee80211_sta_leave(ni);
++				if (vap->iv_roaming == IEEE80211_ROAMING_MANUAL &&
++				    (arg >> 8) == 0) {
++					/* join requested by the application */
++					ic->ic_node_cleanup(ni);
++					ieee80211_notify_node_roam(ni);
++				} else
++					ieee80211_sta_leave(ni);
+ 				/*
+ 				 * Reason 0 is a join to another BSS requested
+ 				 * while in RUN (ieee80211_sta_join1()), e.g.
+@@ -396,7 +402,13 @@ sta_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
+ 			break;
+ 		case IEEE80211_S_SLEEP:		/* cannot happen */
+ 		case IEEE80211_S_RUN:
+-			ieee80211_sta_leave(ni);
++			if (vap->iv_roaming == IEEE80211_ROAMING_MANUAL &&
++			    arg == 1) {
++				/* reassociation requested by the application */
++				ic->ic_node_cleanup(ni);
++				ieee80211_notify_node_roam(ni);
++			} else
++				ieee80211_sta_leave(ni);
+ 			/*
+ 			 * arg 0: disassoc received from the AP.  arg 1:
+ 			 * reassociation after beacon miss (auto roaming

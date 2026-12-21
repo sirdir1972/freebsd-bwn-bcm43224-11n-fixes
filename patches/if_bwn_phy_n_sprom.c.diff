@@ -1,0 +1,71 @@
+--- a/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_sprom.c
++++ b/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_sprom.c
+@@ -112,9 +112,50 @@
+ 	return (0);
+ }
+ 
++/*
++ * SPROM rev 4..10 store the per-core PA parameters and the 5 GHz maximum
++ * output power in separate variables (b43/ssb sprom_extract_r8:
++ * pa{2g,5gl,5g,5gh}w{0,1,2}a<core>, maxp5g{l,,h}a<core>).  Variables a board
++ * does not define are left zero.
++ */
++static void
++bwn_nphy_get_core_power_info_r4_r10_pa(struct bwn_softc *sc, int core,
++    struct bwn_phy_n_core_pwr_info *c)
++{
++	const struct {
++		const char	*band;
++		int16_t		*pa;
++		uint8_t		*maxp;
++	} bands[] = {
++		{ "2g",		c->pa_2g,	NULL },
++		{ "5gl",	c->pa_5gl,	&c->maxpwr_5gl },
++		{ "5g",		c->pa_5g,	&c->maxpwr_5g },
++		{ "5gh",	c->pa_5gh,	&c->maxpwr_5gh },
++	};
++	char		var[sizeof("pa5ghw0a0")];
++	uint16_t	v16;
++	uint8_t		v8;
++	int		b, w;
++
++	for (b = 0; b < nitems(bands); b++) {
++		for (w = 0; w < 3; w++) {
++			snprintf(var, sizeof(var), "pa%sw%da%d", bands[b].band,
++			    w, core);
++			if (bhnd_nvram_getvar_uint16(sc->sc_dev, var, &v16) == 0)
++				bands[b].pa[w] = (int16_t)v16;
++		}
++		if (bands[b].maxp == NULL)
++			continue;
++		snprintf(var, sizeof(var), "maxp%sa%d", bands[b].band, core);
++		if (bhnd_nvram_getvar_uint8(sc->sc_dev, var, &v8) == 0)
++			*bands[b].maxp = v8;
++	}
++}
++
+ static int
+ bwn_nphy_get_core_power_info_r4_r10(struct bwn_softc *sc,
+-    const struct bwn_nphy_power_vars *v, struct bwn_phy_n_core_pwr_info *c)
++    const struct bwn_nphy_power_vars *v, struct bwn_phy_n_core_pwr_info *c,
++    int core)
+ {
+ 	int error;
+ 
+@@ -128,6 +169,7 @@
+ 	if (error)
+ 		return (error);
+ 
++	bwn_nphy_get_core_power_info_r4_r10_pa(sc, core, c);
+ 	return (0);
+ }
+ 
+@@ -170,7 +212,7 @@
+ 
+ 	/* Populate SPROM revision-specific values */
+ 	if (sromrev >= 4 && sromrev <= 10)
+-		return (bwn_nphy_get_core_power_info_r4_r10(sc, v, c));
++		return (bwn_nphy_get_core_power_info_r4_r10(sc, v, c, core));
+ 	else
+ 		return (bwn_nphy_get_core_power_info_r11(sc, v, c));
+ }

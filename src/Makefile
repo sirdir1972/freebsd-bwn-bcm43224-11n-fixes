@@ -38,5 +38,8 @@ SRCS+=  if_bwn_phy_n_core.c
 # This out-of-tree module deliberately includes the GPL N-PHY implementation.
 # KERN_OPTS controls conditional SRCS, but does not populate opt_bwn.h here.
 CFLAGS+= -DBWN_GPL_PHY
+# if_bwn_phy_n_sprom.c (patched copy in this directory) includes its header
+# with quotes; the header itself is unchanged upstream.
+CFLAGS+= -I${SRCTOP}/sys/gnu/dev/bwn/phy_n
 
 .include <bsd.kmod.mk>

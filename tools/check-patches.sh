@@ -23,6 +23,7 @@ sys/dev/bwn/if_bwnreg.h:dev/bwn/if_bwnreg.h
 sys/dev/bwn/if_bwnvar.h:dev/bwn/if_bwnvar.h
 sys/dev/bwn/if_bwn_cordic.h:dev/bwn/if_bwn_cordic.h
 sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.c:if_bwn_phy_n_core.c
+sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_sprom.c:if_bwn_phy_n_sprom.c
 sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.h:gnu/dev/bwn/phy_n/if_bwn_phy_n_core.h"
 
 echo "$map" | while IFS=: read -r up loc; do

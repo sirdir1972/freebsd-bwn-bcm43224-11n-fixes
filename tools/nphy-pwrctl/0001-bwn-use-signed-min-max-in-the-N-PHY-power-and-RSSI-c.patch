@@ -1,0 +1,57 @@
+From 30da43d0788cbfe4ea64307618980282f4b83a6b Mon Sep 17 00:00:00 2001
+From: Patrick Kormann <pkormann@speedmail.ch>
+Date: Mon, 21 Dec 2026 18:11:04 +0100
+Subject: [PATCH 1/2] bwn: use signed min/max in the N-PHY power and RSSI code
+
+FreeBSD's min() and max() take and return u_int, unlike the type-generic
+Linux macros the b43 code was written for.  In
+bwn_nphy_tx_power_ctl_setup() the estimated-power table entry is
+computed as max(pwr, -8): with an unsigned compare -8 always wins, so
+every entry of the TSSI to power table (N-PHY tables 26/27, 0..63) ends
+up as -8 (or -1).
+
+Hardware TX power control reads that table, sees a far too low output
+power and keeps raising the gain.  On a BCM43224 (PHY rev 6) with
+hardware TX power control enabled, throughput collapsed after about
+100 s; with this change it stays stable.
+
+bwn_nphy_rev2_rssi_cal() has the same problem with min() of signed RSSI
+samples.
+
+Use imax()/imin().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.c b/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.c
+index c2e706a89..350431669 100644
+--- a/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.c
++++ b/sys/gnu/dev/bwn/phy_n/if_bwn_phy_n_core.c
+@@ -2484,8 +2484,8 @@ static void bwn_nphy_rev2_rssi_cal(struct bwn_mac *mac, enum n_rssi_type type)
+ 		bwn_nphy_poll_rssi(mac, type, results[vcm], 8);
+ 		if (type == N_RSSI_W1 || type == N_RSSI_W2)
+ 			for (j = 0; j < 2; j++)
+-				miniq[vcm][j] = min(results[vcm][2 * j],
+-						    results[vcm][2 * j + 1]);
++				miniq[vcm][j] = imin(results[vcm][2 * j],
++						     results[vcm][2 * j + 1]);
+ 	}
+ 
+ 	for (i = 0; i < 4; i++) {
+@@ -4381,9 +4381,9 @@ static void bwn_nphy_tx_power_ctl_setup(struct bwn_mac *mac)
+ 		for (i = 0; i < 64; i++) {
+ 			num = 8 * (16 * b0[c] + b1[c] * i);
+ 			den = 32768 + a1[c] * i;
+-			pwr = max((4 * num + den / 2) / den, -8);
++			pwr = imax((4 * num + den / 2) / den, -8);
+ 			if (mac->mac_phy.rev < 3 && (i <= (31 - idle[c] + 1)))
+-				pwr = max(pwr, target[c] + 1);
++				pwr = imax(pwr, target[c] + 1);
+ 			regval[i] = pwr;
+ 		}
+ 		bwn_ntab_write_bulk(mac, BWN_NTAB32(26 + c, 0), 64, regval);
+-- 
+2.47.3
+

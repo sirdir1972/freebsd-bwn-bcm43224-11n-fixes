@@ -37,6 +37,11 @@ Later measurement (ch 40, HT40, same AP, 13 Dec 2026, 10 s runs): download
 ~70–83 Mbit/s already before item 19 (the channel was quieter than in the
 table above), upload ~51 → **~78 Mbit/s** with the TX FIFO preload (19).
 
+Second card (Dec 2026): a different BCM43224 (same model, other board
+revision) was tested against the original one with the same scripts. It
+was not better (5 GHz ~55–79 up / ~44–68 down, original ~68–75 / ~63–73);
+the original card is not defective.
+
 ## What was wrong (and fixed)
 
 All of these are bugs in the FreeBSD driver. The Linux `brcmsmac` driver was
@@ -68,7 +73,8 @@ used as the reference.
      default on).
    - Hardware TX power control is **off** by default
      (`hw.bwn.nphy_txpwrctrl=0`). With it on, throughput collapsed after
-     about 100 s.
+     about 100 s. Cause found later: a broken TSSI power table (27). With
+     that fixed it stays stable, but is not faster than the fixed gain.
    - Diagnostic printouts at attach (board flags, PA type, TX power control).
 
 8. **40 MHz channels (HT40).** The microcode only transmits on a 40 MHz
@@ -113,10 +119,21 @@ used as the reference.
 14. **N-PHY TX IQ/LO calibration bugs** (inherited from b43, where this
     path is dead code): busy-wait condition inverted, best coefficients
     copied the wrong way, TX radio registers saved without core prefix and
-    never restored. Fixed behind `hw.bwn.nphy_txcal_fixes` (default **off**):
-    even with the fixes the calibration result is noise on this card and
-    makes TX worse, root cause unknown. Periodic recalibration
-    (`hw.bwn.percal`) exists but is off for the same reason.
+    never restored. Root cause of the noisy result (found Dec 2026):
+    `txcal_bbmult` was never set, so every step of the calibration tone
+    ladder had amplitude 0 and the calibration measured noise. It is now
+    read from N-PHY table 15 entry 87 like brcmsmac does. Levels of
+    `hw.bwn.nphy_txcal_fixes` (default **0**, read at calibration time, so
+    `kenv` works without a reload):
+    1 = the three bugs above; 2 = plus the baseband multiplier (the
+    coefficients are now repeatable); 3 = plus a port of brcmsmac's
+    pre-calibration TX gain setting (`cal_txgainctrl`, 12 dBm on 2.4 GHz,
+    14 dBm on 5 GHz for PHY rev 6 with internal PA), which needs the TSSI
+    fixes in item 27. Trigger a calibration with `dev.bwn.0.percal_now=1`;
+    `hw.bwn.txcal_debug=1` logs the result. Measured on two cards, 3
+    alternating rounds each: no throughput difference between levels 2 and
+    3, and none against no calibration, so the default stays 0. Periodic
+    recalibration (`hw.bwn.percal`) stays off as well.
 15. **20/40 MHz switch without a full core re-init.** Changing the PHY
     bandwidth (e.g. at the start and end of every scan while on an HT40
     channel) reloaded the microcode and re-initialised the whole core
@@ -259,6 +276,32 @@ used as the reference.
     inits fail. Tested: failed init on a 5 → 2.4 GHz switch, then
     down/up; failed init, then unload/reload; down/up three times during
     iperf3.
+27. **TSSI power table was constant (two porting bugs).** The table that
+    converts the TSSI reading into output power (N-PHY tables 26/27,
+    entries 0–63) was -8 everywhere:
+    - `bwn_nphy_get_core_power_info()` read only the idle TSSI targets for
+      SPROM revisions 4–10. The per-core PA coefficients
+      (`pa{2g,5gl,5g,5gh}w{0,1,2}a<core>`) and the 5 GHz maximum power
+      (`maxp5g{l,,h}a<core>`) stayed 0. Now read like b43/ssb does.
+    - `bwn_nphy_tx_power_ctl_setup()` computes each entry as
+      `max(pwr, -8)`. FreeBSD's `max()` is unsigned, unlike the Linux macro
+      b43 was written for, so -8 always won. Now `imax()`; the same misuse
+      of `min()` with signed RSSI values in the rev 2 RSSI calibration is
+      now `imin()`.
+
+    With both, the table goes from ~19.5 dBm down to 0 dBm, the TX gain
+    calibration (14, level 3) converges, and hardware TX power control no
+    longer drives the PA into saturation. These two are upstream
+    candidates: `tools/nphy-pwrctl/` (against -head, not sent yet).
+28. **PAPD (PA predistortion) port, experimental, off.** brcmsmac runs a
+    PAPD calibration for internal-PA chips after the TX IQ/LO
+    calibration; b43/bwn never had it. The PHY rev 3–6 part is ported
+    (`hw.bwn.nphy_papd`: 0 = untouched, default; 1 = calibrate on the next
+    `percal_now`; 2 = switch the predistorter off). It runs without
+    timeouts but makes 64-QAM clearly worse (MCS13–15 success drops from
+    ~70–85 % to ~10–25 %), so it is not used. Side note: the chip comes up
+    with the predistorter bit set (`0x297`/`0x29b` = `0x0005`) and
+    uncalibrated tables; switching it off made no clear difference.
 
 ## Roaming between access points (wpa_supplicant)
 
@@ -370,7 +413,7 @@ scan, so shorten that: `scanvalid 15` in `ifconfig_wlan0`
 - PHY TX errors (TX FIFO underflows): ~50 per minute remained in the
   10-minute soak test after (18); with the FIFO preload (19) the upload runs
   had 0 (10 s runs). They are harmless either way since (18). TX IQ/LO
-  calibration does not produce usable results (see 14).
+  calibration now works (14) but gives no measurable gain.
 - ~9 % of aggregates get no Block-ACK (15–25 % before the TX FIFO fixes in
   18). Firmware 784 (broadcom-wl-6.30.163.46, cut with b43-fwcutter) works
   as a drop-in replacement but made no measurable difference.
@@ -383,9 +426,14 @@ scan, so shorten that: `scanvalid 15` in `ifconfig_wlan0`
   WLAN slowed down a lot, with or without the coexistence flag (25). Keep
   WLAN on 5 GHz when using Bluetooth audio.
 - No noise floor measurement on N-PHY (fixed value).
-- Hardware TX power control (`hw.bwn.nphy_txpwrctrl=1`) is broken: with it
-  on, no rate gets through. The per-rate power offsets are never filled in
-  (in b43 either).
+- Hardware TX power control (`hw.bwn.nphy_txpwrctrl=1`): stable since (27),
+  but MCS14/15 do worse than with the fixed gain. The per-rate power
+  offsets are never filled in (in b43 either), so it aims at ~17 dBm for
+  every rate.
+- 2.4 GHz under upload: the access point here sometimes disassociates the
+  client with reason 34 ("too many frames need to be acknowledged"); the
+  client reconnects at once (or roams to the same SSID on 5 GHz, which is
+  the expected behaviour). Seen with both cards.
 - Many tunables and debug sysctls left in from the analysis; needs cleanup
   before upstreaming.
 
@@ -461,7 +509,9 @@ ifconfig wlan0 media autoselect mode auto
 | `rxfer` | 0 | pass bad-FCS frames to count per-rate frame error rate |
 | `rssi2x` | 1 | report SNR in 0.5 dB units as net80211 expects |
 | `chanfix` | 7 | brcmsmac channel settings (1 spuravoid, 2 crsminu, 4 BSELU20) |
-| `nphy_txcal_fixes` | 0 | TX IQ/LO calibration fixes (experimental) |
+| `nphy_txcal_fixes` | 0 | TX IQ/LO calibration fixes 1–3 (14); read at calibration time |
+| `txcal_debug` | 0 | log calibration results (`txcal:`, `txgainctrl:`, `pwrctl:`, `papd:`) |
+| `nphy_papd` | 0 | PAPD calibration (28): 1 = calibrate, 2 = predistorter off |
 | `percal` / `percal_int` | 0 / 300 | periodic N-PHY recalibration (experimental) |
 | `fastbw` | 1 | 20/40 MHz switch by PHY reset + PHY init (also a sysctl) |
 | `pwsearch` / `pwstep` | 1 / 10 | TX power search (16); gain index steps per level (~0.5 dB each) |
@@ -481,7 +531,8 @@ MAC statistics, same layout as brcmsmac `struct macstat`), `dev.bwn.0.txfifo`,
 rate, MCS0–15), `dev.bwn.0.txpi` (TX gain index per core; write `N` or
 `N/M`, `-1` = default), `hw.bwn.rxfer_me` (count `rx_fer` only for frames
 addressed to us), `dev.bwn.0.rxiq` (N-PHY RX IQ compensation, writable), `dev.bwn.0.gpio` / `dev.bwn.0.gpio_oe` (GPIO pins, PSM GPIO
-registers; `gpio_oe` is writable).
+registers; `gpio_oe` is writable), `dev.bwn.0.percal_now` (write 1: run
+an N-PHY calibration now).
 `tools/w80211stats.c` dumps the net80211 statistics.
 
 ## Upstream
@@ -492,7 +543,8 @@ FreeBSD PR 301822 (currently v3 of the series: patch 3 also clears the
 ring slot when the DMA mapping fails, found in an additional review).
 Part 1 has landed in FreeBSD -head (December 2026). Sent separately: the
 RX frame length check (22). Prepared, not sent yet: the raw TX fix from
-item 24. Part 2, the improvements above, comes next: rebased on -head and
+item 24 and the two TSSI fixes from item 27 (`tools/nphy-pwrctl/`).
+Part 2, the improvements above, comes next: rebased on -head and
 split into small patches for review on reviews.freebsd.org, with the
 goal of working 11n on N-PHY before stable/16 is branched.
 

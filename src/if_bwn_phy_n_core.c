@@ -2502,7 +2502,7 @@ static void bwn_nphy_rev2_rssi_cal(struct bwn_mac *mac, enum n_rssi_type type)
 		bwn_nphy_poll_rssi(mac, type, results[vcm], 8);
 		if (type == N_RSSI_W1 || type == N_RSSI_W2)
 			for (j = 0; j < 2; j++)
-				miniq[vcm][j] = min(results[vcm][2 * j],
+				miniq[vcm][j] = imin(results[vcm][2 * j],
 						    results[vcm][2 * j + 1]);
 	}
 
@@ -4090,6 +4090,132 @@ out:
 	return (error);
 }
 
+/*
+ * brcmsmac wlc_phy_est_tonepwr_nphy: estimated output power of a playing
+ * tone per core, in quarter dBm, from the TSSI and the power table that
+ * bwn_nphy_tx_power_ctl_setup() writes (tables 26/27, entries 0-63).
+ */
+static void bwn_nphy_est_tonepwr(struct bwn_mac *mac, int32_t *qdbm,
+    uint8_t nsamp, int32_t *tssi_out)
+{
+	int32_t idle[2], buf[4], tssi[2], idx;
+	uint16_t r;
+	int c, t;
+
+	r = BWN_PHY_READ(mac, BWN_NPHY_TXPCTL_ITSSI);
+	t = r & 0x3f;
+	idle[0] = (t <= 31) ? t : t - 64;
+	t = (r >> 8) & 0x3f;
+	idle[1] = (t <= 31) ? t : t - 64;
+
+	bwn_nphy_poll_rssi(mac, bwn_current_band(mac) == BWN_BAND_5G ?
+	    N_RSSI_TSSI_5G : N_RSSI_TSSI_2G, buf, nsamp);
+	tssi[0] = buf[0] / nsamp;
+	tssi[1] = buf[2] / nsamp;
+
+	for (c = 0; c < 2; c++) {
+		idx = idle[c] - tssi[c] + 64;
+		if (idx < 0)
+			idx = 0;
+		else if (idx > 63)
+			idx = 63;
+		qdbm[c] = (int32_t)bwn_ntab_read(mac, BWN_NTAB32(26 + c, idx));
+		if (tssi_out != NULL)
+			tssi_out[c] = tssi[c];
+	}
+}
+
+/*
+ * brcmsmac wlc_phy_cal_txgainctrl_nphy (phy rev < 7: step 1): choose per
+ * core the TX gain index at which a cal tone comes out at about dbm_target,
+ * starting from the current index.  Leaves that gain programmed (the caller
+ * restores the normal one after the cal) and sets txcal_bbmult.
+ * PHY rev 6 with internal PA uses 12 dBm on 2.4 GHz and 14 dBm on 5 GHz
+ * (wlc_phy_precal_txgain_nphy).
+ */
+static void bwn_nphy_cal_txgainctrl(struct bwn_mac *mac, int32_t dbm_target)
+{
+	struct bwn_phy_n *nphy = mac->mac_phy.phy_n;
+	int32_t qdbm[2], tssi[2], idx[2], delta;
+	uint16_t save[4], bbcfg, m0m1, cur;
+	uint32_t freq;
+	bool avoid;
+	int c, loop, dbg = 0;
+
+	TUNABLE_INT_FETCH("hw.bwn.txcal_debug", &dbg);
+	freq = bwn_is_40mhz(mac) ? 5000 : 2500;
+	idx[0] = nphy->txpi.used[0];
+	idx[1] = nphy->txpi.used[1];
+
+	if (nphy->hang_avoid)
+		bwn_nphy_stay_in_carrier_search(mac, true);
+	avoid = nphy->hang_avoid;
+	nphy->hang_avoid = false;
+
+	save[0] = BWN_PHY_READ(mac, BWN_PHY_N(0x91));
+	save[1] = BWN_PHY_READ(mac, BWN_PHY_N(0x92));
+	save[2] = BWN_PHY_READ(mac, BWN_PHY_N(0xe7));
+	save[3] = BWN_PHY_READ(mac, BWN_PHY_N(0xec));
+	bwn_nphy_rf_ctl_intc_override(mac, N_INTC_OVERRIDE_PA, 1, 3);
+	bwn_nphy_rf_ctl_intc_override(mac, N_INTC_OVERRIDE_TRSW, 0x2, 1);
+	bwn_nphy_rf_ctl_intc_override(mac, N_INTC_OVERRIDE_TRSW, 0x8, 2);
+
+	bbcfg = BWN_PHY_READ(mac, BWN_NPHY_BBCFG);
+	BWN_PHY_MASK(mac, BWN_NPHY_BBCFG, 0x7fff);
+
+	m0m1 = bwn_ntab_read(mac, BWN_NTAB16(15, 87));
+
+	for (c = 0; c < 2; c++) {
+		for (loop = 0; loop < 2; loop++) {
+			bwn_nphy_tx_tone(mac, freq, 250, false, false, false);
+			cur = (c == 0) ? (m0m1 & 0xff00) : (m0m1 & 0x00ff);
+			bwn_ntab_write(mac, BWN_NTAB16(15, 87), cur);
+			bwn_ntab_write(mac, BWN_NTAB16(15, 95), cur);
+			DELAY(50);
+			bwn_nphy_est_tonepwr(mac, qdbm, 64, tssi);
+			nphy->bb_mult_save = 0;
+			bwn_nphy_stop_playback(mac);
+
+			delta = dbm_target * 4 - qdbm[c];
+			if (dbg)
+				BWN_ERRPRINTF(mac->mac_sc,
+				    "txgainctrl: core %d idx %d tssi %d "
+				    "pwr %d qdBm target %d -> idx %d itssi %04x "
+				    "lut[0,16,32,48,63] %d %d %d %d %d\n", c,
+				    idx[c], tssi[c], qdbm[c], dbm_target * 4,
+				    MAX(0, MIN(127, idx[c] - delta)),
+				    BWN_PHY_READ(mac, BWN_NPHY_TXPCTL_ITSSI),
+				    (int32_t)bwn_ntab_read(mac, BWN_NTAB32(26 + c, 0)),
+				    (int32_t)bwn_ntab_read(mac, BWN_NTAB32(26 + c, 16)),
+				    (int32_t)bwn_ntab_read(mac, BWN_NTAB32(26 + c, 32)),
+				    (int32_t)bwn_ntab_read(mac, BWN_NTAB32(26 + c, 48)),
+				    (int32_t)bwn_ntab_read(mac, BWN_NTAB32(26 + c, 63)));
+			idx[c] -= delta;
+			if (idx[c] < 0)
+				idx[c] = 0;
+			else if (idx[c] > 127)
+				idx[c] = 127;
+			nphy->txpi.user[c] = idx[c];
+			bwn_nphy_tx_power_fix(mac);
+		}
+	}
+
+	nphy->txpi.user[0] = idx[0];
+	nphy->txpi.user[1] = idx[1];
+	bwn_nphy_tx_power_fix(mac);
+	nphy->txcal_bbmult = bwn_ntab_read(mac, BWN_NTAB16(15, 87));
+
+	BWN_PHY_WRITE(mac, BWN_NPHY_BBCFG, bbcfg);
+	BWN_PHY_WRITE(mac, BWN_PHY_N(0x91), save[0]);
+	BWN_PHY_WRITE(mac, BWN_PHY_N(0x92), save[1]);
+	BWN_PHY_WRITE(mac, BWN_PHY_N(0xe7), save[2]);
+	BWN_PHY_WRITE(mac, BWN_PHY_N(0xec), save[3]);
+
+	nphy->hang_avoid = avoid;
+	if (nphy->hang_avoid)
+		bwn_nphy_stay_in_carrier_search(mac, false);
+}
+
 static void bwn_nphy_ipa_internal_tssi_setup(struct bwn_mac *mac)
 {
 	struct bwn_phy *phy = &mac->mac_phy;
@@ -4461,12 +4587,26 @@ static void bwn_nphy_tx_power_ctl_setup(struct bwn_mac *mac)
 		for (i = 0; i < 64; i++) {
 			num = 8 * (16 * b0[c] + b1[c] * i);
 			den = 32768 + a1[c] * i;
-			pwr = max((4 * num + den / 2) / den, -8);
+			pwr = imax((4 * num + den / 2) / den, -8);
 			if (mac->mac_phy.rev < 3 && (i <= (31 - idle[c] + 1)))
-				pwr = max(pwr, target[c] + 1);
+				pwr = imax(pwr, target[c] + 1);
 			regval[i] = pwr;
 		}
 		bwn_ntab_write_bulk(mac, BWN_NTAB32(26 + c, 0), 64, regval);
+		{
+			int dbg = 0;
+
+			TUNABLE_INT_FETCH("hw.bwn.txcal_debug", &dbg);
+			if (dbg)
+				BWN_ERRPRINTF(mac->mac_sc, "pwrctl: freq %u "
+				    "core %d a1 %d b0 %d b1 %d idle %d "
+				    "target %d ppr_max %d lut[0,16,32,48,63] "
+				    "%d %d %d %d %d rd %d\n", freq, c, a1[c],
+				    b0[c], b1[c], idle[c], target[c], ppr_max,
+				    regval[0], regval[16], regval[32],
+				    regval[48], regval[63], (int32_t)
+				    bwn_ntab_read(mac, BWN_NTAB32(26 + c, 32)));
+		}
 	}
 
 	bwn_nphy_tx_prepare_adjusted_power_table(mac);
@@ -5336,6 +5476,417 @@ static void bwn_nphy_int_pa_set_tx_dig_filters(struct bwn_mac *mac)
 	}
 }
 
+/*
+ * PAPD (PA pre-distortion) calibration for internal-PA N-PHY rev 3..6,
+ * ported from brcmsmac phy_n.c (ISC license, Copyright (c) 2010 Broadcom
+ * Corporation): wlc_phy_a4 (PAPD cal), wlc_phy_a3_nphy (gain search),
+ * wlc_phy_a2_nphy (one cal run), wlc_phy_a1_nphy (epsilon smoothing),
+ * wlc_phy_papd_cal_setup_nphy / _cleanup_nphy.  Only the PHY rev < 7
+ * (radio 2056) branches are ported.  b43/bwn never had this; brcmsmac runs
+ * it after the TX IQ/LO cal on every full calibration.
+ */
+#define	BWN_NPHY_PAPD_EPS_TBL_SIZE	64
+#define	BWN_NPHY_PAPD_CAL_FULL		0
+#define	BWN_NPHY_PAPD_CAL_GCTRL		2
+
+static const uint32_t bwn_nphy_papd_scaltbl[64] = {
+	0x0ae2002f, 0x0a3b0032, 0x09a70035, 0x09220038,
+	0x0887003c, 0x081f003f, 0x07a20043, 0x07340047,
+	0x06d2004b, 0x067a004f, 0x06170054, 0x05bf0059,
+	0x0571005e, 0x051e0064, 0x04d3006a, 0x04910070,
+	0x044c0077, 0x040f007e, 0x03d90085, 0x03a1008d,
+	0x036f0095, 0x033d009e, 0x030b00a8, 0x02e000b2,
+	0x02b900bc, 0x029200c7, 0x026d00d3, 0x024900e0,
+	0x022900ed, 0x020a00fb, 0x01ec010a, 0x01d0011a,
+	0x01b7012a, 0x019e013c, 0x0187014f, 0x01720162,
+	0x015d0177, 0x0149018e, 0x013701a5, 0x012601be,
+	0x011501d9, 0x010501f5, 0x00f70212, 0x00e90232,
+	0x00dc0253, 0x00d00276, 0x00c4029c, 0x00b902c3,
+	0x00af02ed, 0x00a5031a, 0x009c0349, 0x0093037a,
+	0x008b03af, 0x008303e7, 0x007c0422, 0x00750461,
+	0x006e04a3, 0x006804ea, 0x00620534, 0x005d0583,
+	0x005805d7, 0x0053062f, 0x004e068d, 0x004a06f1
+};
+
+static const int8_t bwn_nphy_papd_pga_gain_delta_ipa_2g[16] = {
+	-114, -108, -98, -91, -84, -78, -70, -62,
+	-54, -46, -39, -31, -23, -15, -8, 0
+};
+
+static const int8_t bwn_nphy_papd_pga_gain_delta_ipa_5g[16] = {
+	-100, -95, -89, -83, -77, -70, -63, -56,
+	-48, -41, -33, -25, -19, -12, -6, 0
+};
+
+struct bwn_nphy_papd_state {
+	uint16_t	afectrl[2];
+	uint16_t	afeoverride[2];
+	uint16_t	vga_master[2];
+	uint16_t	fbmix[2];
+	uint16_t	intpa_master[2];
+	uint16_t	mm;
+};
+
+static int
+bwn_nphy_papd_mode(void)
+{
+	int v = 0;
+
+	TUNABLE_INT_FETCH("hw.bwn.nphy_papd", &v);
+	return (v);
+}
+
+static void
+bwn_nphy_papd_decode_eps(uint32_t eps, int32_t *re, int32_t *im)
+{
+	*im = (eps >> 13) & 0x1fff;
+	if (*im > 0xfff)
+		*im -= 0x2000;
+	*re = eps & 0x1fff;
+	if (*re > 0xfff)
+		*re -= 0x2000;
+}
+
+static uint32_t
+bwn_nphy_papd_eps_tbl(int core)
+{
+	return (core == 0 ? 31 : 33);
+}
+
+static void
+bwn_nphy_papd_set_bbmult(struct bwn_mac *mac, uint8_t m0, uint8_t m1)
+{
+	uint16_t m0m1 = (m0 << 8) | m1;
+
+	bwn_ntab_write(mac, BWN_NTAB16(15, 87), m0m1);
+	bwn_ntab_write(mac, BWN_NTAB16(15, 95), m0m1);
+}
+
+/* wlc_phy_papd_cal_setup_nphy, PHY rev < 7 */
+static void
+bwn_nphy_papd_cal_setup(struct bwn_mac *mac, struct bwn_nphy_papd_state *st,
+    int core)
+{
+	uint16_t rx = core == 0 ? B2056_RX0 : B2056_RX1;
+	uint16_t tx = core == 0 ? B2056_TX0 : B2056_TX1;
+	bool g = bwn_current_band(mac) == BWN_BAND_2G;
+
+	bwn_nphy_rf_ctl_override(mac, 0x1000, 0, 0x3, false);
+	bwn_nphy_rf_ctl_override(mac, 0x0008, 1, 0, false);
+	bwn_nphy_rf_ctl_override(mac, 0x0001, 0, 0x3, false);
+	bwn_nphy_rf_ctl_override(mac, 0x0004, 1, 0x3, false);
+	bwn_nphy_rf_ctl_override(mac, 0x0002, 1, 0x3, false);
+
+	st->afectrl[core] = BWN_PHY_READ(mac, BWN_PHY_N(core == 0 ? 0xa6 : 0xa7));
+	st->afeoverride[core] = BWN_PHY_READ(mac,
+	    BWN_PHY_N(core == 0 ? 0x8f : 0xa5));
+	BWN_PHY_MASK(mac, BWN_PHY_N(core == 0 ? 0xa6 : 0xa7), ~0x0007);
+	BWN_PHY_SET(mac, BWN_PHY_N(core == 0 ? 0x8f : 0xa5), 0x0007);
+
+	st->vga_master[core] = BWN_RF_READ(mac, rx | B2056_RX_VGA_MASTER);
+	BWN_RF_WRITE(mac, rx | B2056_RX_VGA_MASTER, 0x2b);
+	if (g) {
+		st->fbmix[core] = BWN_RF_READ(mac, rx | B2056_RX_TXFBMIX_G);
+		st->intpa_master[core] = BWN_RF_READ(mac,
+		    tx | B2056_TX_INTPAG_MASTER);
+		BWN_RF_WRITE(mac, rx | B2056_RX_TXFBMIX_G, 0x03);
+		BWN_RF_WRITE(mac, tx | B2056_TX_INTPAG_MASTER, 0x04);
+	} else {
+		st->fbmix[core] = BWN_RF_READ(mac, rx | B2056_RX_TXFBMIX_A);
+		st->intpa_master[core] = BWN_RF_READ(mac,
+		    tx | B2056_TX_INTPAA_MASTER);
+		BWN_RF_WRITE(mac, rx | B2056_RX_TXFBMIX_A, 0x03);
+		BWN_RF_WRITE(mac, tx | B2056_TX_INTPAA_MASTER, 0x04);
+	}
+
+	bwn_nphy_tx_tone(mac, 4000, 181, false, false, false);
+
+	BWN_PHY_SET(mac, core == 0 ? BWN_NPHY_PAPD_EN0 : BWN_NPHY_PAPD_EN1, 0x1);
+	BWN_PHY_MASK(mac, core == 0 ? BWN_NPHY_PAPD_EN1 : BWN_NPHY_PAPD_EN0,
+	    ~0x1);
+	bwn_nphy_rf_ctl_override(mac, 0x0008, 0, 0x3, false);
+}
+
+/* wlc_phy_papd_cal_cleanup_nphy, PHY rev < 7 */
+static void
+bwn_nphy_papd_cal_cleanup(struct bwn_mac *mac, struct bwn_nphy_papd_state *st)
+{
+	bool g = bwn_current_band(mac) == BWN_BAND_2G;
+	int core;
+
+	bwn_nphy_stop_playback(mac);
+
+	bwn_nphy_rf_ctl_override(mac, 0x1000, 0, 0x3, true);
+	bwn_nphy_rf_ctl_override(mac, 0x2000, 0, 0x3, true);
+	bwn_nphy_rf_ctl_override(mac, 0x0001, 0, 0x3, true);
+	bwn_nphy_rf_ctl_override(mac, 0x0004, 0, 0x3, true);
+	bwn_nphy_rf_ctl_override(mac, 0x0002, 0, 0x3, true);
+
+	for (core = 0; core < 2; core++) {
+		uint16_t rx = core == 0 ? B2056_RX0 : B2056_RX1;
+		uint16_t tx = core == 0 ? B2056_TX0 : B2056_TX1;
+
+		BWN_RF_WRITE(mac, rx | B2056_RX_VGA_MASTER,
+		    st->vga_master[core]);
+		if (g) {
+			BWN_RF_WRITE(mac, rx | B2056_RX_TXFBMIX_G,
+			    st->fbmix[core]);
+			BWN_RF_WRITE(mac, tx | B2056_TX_INTPAG_MASTER,
+			    st->intpa_master[core]);
+		} else {
+			BWN_RF_WRITE(mac, rx | B2056_RX_TXFBMIX_A,
+			    st->fbmix[core]);
+			BWN_RF_WRITE(mac, tx | B2056_TX_INTPAA_MASTER,
+			    st->intpa_master[core]);
+		}
+		BWN_PHY_WRITE(mac, BWN_PHY_N(core == 0 ? 0xa6 : 0xa7),
+		    st->afectrl[core]);
+		BWN_PHY_WRITE(mac, BWN_PHY_N(core == 0 ? 0x8f : 0xa5),
+		    st->afeoverride[core]);
+	}
+
+	bwn_nphy_papd_set_bbmult(mac, st->mm >> 8, st->mm & 0xff);
+	bwn_nphy_rf_ctl_override(mac, 0x0008, 0, 0x3, true);
+}
+
+/* wlc_phy_a1_nphy: moving-average smoothing of the epsilon table */
+static void
+bwn_nphy_papd_smooth(struct bwn_mac *mac, int core, uint32_t winsz,
+    uint32_t start, uint32_t end)
+{
+	uint32_t src[BWN_NPHY_PAPD_EPS_TBL_SIZE], dst[BWN_NPHY_PAPD_EPS_TBL_SIZE];
+	uint32_t tbl = bwn_nphy_papd_eps_tbl(core);
+	uint32_t sz = end - start + 1;
+
+	bwn_ntab_read_bulk(mac, BWN_NTAB32(tbl, 0), BWN_NPHY_PAPD_EPS_TBL_SIZE,
+	    src);
+	memset(dst, 0, sizeof(dst));
+	do {
+		uint32_t lo, hi, n;
+		int32_t re, im, sre = 0, sim = 0;
+
+		lo = end - MIN(end, winsz >> 1);
+		hi = MIN(BWN_NPHY_PAPD_EPS_TBL_SIZE - 1, end + (winsz >> 1));
+		n = hi - lo + 1;
+		do {
+			bwn_nphy_papd_decode_eps(src[hi], &re, &im);
+			sre += re;
+			sim += im;
+		} while (hi-- != lo);
+		sre /= (int32_t)n;
+		sim /= (int32_t)n;
+		dst[end] = (((uint32_t)sim & 0x1fff) << 13) |
+		    ((uint32_t)sre & 0x1fff);
+	} while (end-- != start);
+
+	bwn_ntab_write_bulk(mac, BWN_NTAB32(tbl, start), sz, &dst[start]);
+}
+
+/* wlc_phy_a2_nphy, PHY rev 3..6: one PAPD cal run at gain index 'index' */
+static int
+bwn_nphy_papd_cal_run(struct bwn_mac *mac, int index, int mode, int core)
+{
+	bool g = bwn_current_band(mac) == BWN_BAND_2G;
+	bool bw40 = bwn_is_40mhz(mac);
+	uint16_t gain, pga, a1, a2, a3;
+	uint8_t m[2];
+	int other = core ^ 1, i;
+
+	pga = 15 - (index >> 3);
+	if (g)
+		gain = (mac->mac_phy.rev >= 6 ? 0x00f7 :
+		    mac->mac_phy.rev == 5 ? 0x10f7 : 0x50f7) | (pga << 8);
+	else
+		gain = 0x70f7 | (pga << 8);
+	bwn_nphy_rf_ctl_override(mac, 0x2000, gain, 1 << core, false);
+
+	m[core] = g ? (bw40 ? 45 : 64) : (bw40 ? 75 : 107);
+	m[other] = 0;
+	bwn_nphy_papd_set_bbmult(mac, m[0], m[1]);
+
+	a2 = 63;
+	if (mode == BWN_NPHY_PAPD_CAL_GCTRL) {
+		a1 = 63;
+		a3 = 25;
+	} else {
+		a1 = 25;
+		a3 = 25;
+	}
+
+	BWN_PHY_SET(mac, core == 0 ? BWN_NPHY_PAPD_EN0 : BWN_NPHY_PAPD_EN1, 0x1);
+	BWN_PHY_MASK(mac, other == 0 ? BWN_NPHY_PAPD_EN0 : BWN_NPHY_PAPD_EN1,
+	    ~0x1);
+	if (mac->mac_phy.rev >= 6) {
+		BWN_PHY_SET(mac, BWN_PHY_N(core == 0 ? 0x2a3 : 0x2a4), 1 << 13);
+		BWN_PHY_MASK(mac, BWN_PHY_N(other == 0 ? 0x2a3 : 0x2a4),
+		    ~(1 << 13));
+		BWN_PHY_WRITE(mac, BWN_PHY_N(0x2a1), 0x20);
+		BWN_PHY_WRITE(mac, BWN_PHY_N(0x2a2), 0x60);
+		BWN_PHY_SETMASK(mac, BWN_PHY_N(core == 0 ? 0x2a3 : 0x2a4),
+		    ~(0xf << 4), 9 << 4);
+		BWN_PHY_SETMASK(mac, BWN_PHY_N(core == 0 ? 0x2a3 : 0x2a4),
+		    ~(0xf << 8), 9 << 8);
+		BWN_PHY_SETMASK(mac, BWN_PHY_N(core == 0 ? 0x2a3 : 0x2a4),
+		    ~0xf, 0x2);
+		BWN_PHY_WRITE(mac, BWN_PHY_N(0x2e5), 0x20);
+	} else {
+		BWN_PHY_SET(mac, BWN_PHY_N(core == 0 ? 0x2a3 : 0x2a4), 1 << 11);
+		BWN_PHY_MASK(mac, BWN_PHY_N(other == 0 ? 0x2a3 : 0x2a4),
+		    ~(1 << 11));
+		BWN_PHY_WRITE(mac, BWN_PHY_N(0x2a1), 0x80);
+		BWN_PHY_WRITE(mac, BWN_PHY_N(0x2a2), 0x600);
+		BWN_PHY_MASK(mac, BWN_PHY_N(core == 0 ? 0x2a3 : 0x2a4),
+		    ~((0x7 << 4) | (0x7 << 8)));
+		BWN_PHY_SETMASK(mac, BWN_PHY_N(core == 0 ? 0x2a3 : 0x2a4),
+		    ~0x7, 0x3);
+		BWN_PHY_SETMASK(mac, BWN_PHY_N(0x2a0), ~(0x3f << 8), 0x20 << 8);
+	}
+	BWN_PHY_SETMASK(mac, BWN_PHY_N(0x2a0), ~0x3f, a3);
+	BWN_PHY_SETMASK(mac, BWN_PHY_N(0x29f), ~0x3f, a1);
+	BWN_PHY_SETMASK(mac, BWN_PHY_N(0x29f), ~(0x3f << 8), a2 << 8);
+
+	bwn_nphy_rf_ctl_override(mac, 0x0008, 1, 0x3, false);
+	BWN_PHY_WRITE(mac, BWN_PHY_N(0x2be), 1);
+	for (i = 0; i < 10000; i++) {
+		if (BWN_PHY_READ(mac, BWN_PHY_N(0x2be)) == 0)
+			break;
+		DELAY(10);
+	}
+	bwn_nphy_rf_ctl_override(mac, 0x0008, 0, 0x3, false);
+
+	bwn_ntab_write(mac, BWN_NTAB32(bwn_nphy_papd_eps_tbl(core), a3), 0);
+	if (mode != BWN_NPHY_PAPD_CAL_GCTRL)
+		bwn_nphy_papd_smooth(mac, core, 5, 0, 40);
+	return (i < 10000 ? 0 : ETIMEDOUT);
+}
+
+/* wlc_phy_a3_nphy, PHY rev < 7: find the highest gain that just clips */
+static int
+bwn_nphy_papd_gain_search(struct bwn_mac *mac, int start, int core,
+    int *err)
+{
+	bool clip, prev = false, first = true;
+	int32_t re, im;
+	uint32_t eps;
+	int idx = start, it;
+
+	for (it = 0; it < 10; it++) {
+		if (bwn_nphy_papd_cal_run(mac, idx, BWN_NPHY_PAPD_CAL_GCTRL,
+		    core))
+			(*err)++;
+		eps = bwn_ntab_read(mac,
+		    BWN_NTAB32(bwn_nphy_papd_eps_tbl(core), 63));
+		bwn_nphy_papd_decode_eps(eps, &re, &im);
+		clip = re == 4095 || re == -4096 || im == 4095 || im == -4096;
+		if (!first && clip != prev) {
+			if (!clip)
+				idx -= 8;
+			break;
+		}
+		idx += clip ? 8 : -8;
+		if (idx < 0 || idx > 127) {
+			idx = idx < 0 ? 0 : 127;
+			break;
+		}
+		first = false;
+		prev = clip;
+	}
+	return (idx);
+}
+
+/* wlc_phy_a4, PHY rev 3..6 */
+static int
+bwn_nphy_papd_cal(struct bwn_mac *mac)
+{
+	struct bwn_nphy_papd_state st;
+	bool g = bwn_current_band(mac) == BWN_BAND_2G;
+	int core, idx[2], off[2], err = 0, dbg = 0, i;
+	uint16_t bbcfg;
+
+	TUNABLE_INT_FETCH("hw.bwn.txcal_debug", &dbg);
+	memset(&st, 0, sizeof(st));
+	bwn_nphy_stay_in_carrier_search(mac, true);
+
+	bwn_ntab_write_bulk(mac, BWN_NTAB32(32, 0), 64, bwn_nphy_papd_scaltbl);
+	bwn_ntab_write_bulk(mac, BWN_NTAB32(34, 0), 64, bwn_nphy_papd_scaltbl);
+
+	bbcfg = BWN_PHY_READ(mac, BWN_NPHY_BBCFG);
+	BWN_PHY_MASK(mac, BWN_NPHY_BBCFG, 0x7fff);
+
+	for (core = 0; core < 2; core++)
+		for (i = 0; i < BWN_NPHY_PAPD_EPS_TBL_SIZE; i++)
+			bwn_ntab_write(mac,
+			    BWN_NTAB32(bwn_nphy_papd_eps_tbl(core), i), 0);
+
+	/* wlc_phy_ipa_restore_tx_digi_filts_nphy */
+	if (bwn_is_40mhz(mac))
+		bwn_nphy_pa_set_tx_dig_filter(mac, 0x195,
+		    tbl_tx_filter_coef_rev4[4]);
+	else
+		bwn_nphy_pa_set_tx_dig_filter(mac, 0x186,
+		    tbl_tx_filter_coef_rev4[3]);
+
+	st.mm = bwn_ntab_read(mac, BWN_NTAB16(15, 87));
+	for (core = 0; core < 2; core++) {
+		bwn_nphy_papd_cal_setup(mac, &st, core);
+		idx[core] = bwn_nphy_papd_gain_search(mac, 16, core, &err);
+		if (bwn_nphy_papd_cal_run(mac, idx[core],
+		    BWN_NPHY_PAPD_CAL_FULL, core))
+			err++;
+	}
+	bwn_nphy_papd_cal_cleanup(mac, &st);
+
+	for (core = 0; core < 2; core++) {
+		int pga = 15 - (idx[core] >> 3);
+		int eps_offset = mac->mac_phy.rev < 5 ? 4 : 2;
+		int d, b10;
+
+		if (g) {
+			d = -(bwn_nphy_papd_pga_gain_delta_ipa_2g[pga] + 1) / 2;
+			b10 = 0;
+		} else {
+			d = -(bwn_nphy_papd_pga_gain_delta_ipa_5g[pga] + 1) / 2;
+			b10 = -9;
+		}
+		off[core] = -60 + 27 + eps_offset + d + b10;
+		BWN_PHY_SETMASK(mac, BWN_PHY_N(core == 0 ? 0x298 : 0x29c),
+		    0x007f, ((uint16_t)off[core] << 7) & (0x1ff << 7));
+	}
+
+	BWN_PHY_SET(mac, BWN_NPHY_PAPD_EN0, 0x1);
+	BWN_PHY_SET(mac, BWN_NPHY_PAPD_EN1, 0x1);
+	if (mac->mac_phy.rev >= 6) {
+		BWN_PHY_MASK(mac, BWN_PHY_N(0x2a3), ~(1 << 13));
+		BWN_PHY_MASK(mac, BWN_PHY_N(0x2a4), ~(1 << 13));
+	} else {
+		BWN_PHY_MASK(mac, BWN_PHY_N(0x2a3), ~(1 << 11));
+		BWN_PHY_MASK(mac, BWN_PHY_N(0x2a4), ~(1 << 11));
+	}
+
+	BWN_PHY_WRITE(mac, BWN_NPHY_BBCFG, bbcfg);
+	bwn_nphy_int_pa_set_tx_dig_filters(mac);
+	bwn_nphy_stay_in_carrier_search(mac, false);
+
+	if (dbg)
+		BWN_ERRPRINTF(mac->mac_sc, "papd: idx %d/%d epsoff %d/%d "
+		    "timeouts %d eps0[0,20,40]=%08x %08x %08x "
+		    "eps1[0,20,40]=%08x %08x %08x\n",
+		    idx[0], idx[1], off[0], off[1], err,
+		    bwn_ntab_read(mac, BWN_NTAB32(31, 0)),
+		    bwn_ntab_read(mac, BWN_NTAB32(31, 20)),
+		    bwn_ntab_read(mac, BWN_NTAB32(31, 40)),
+		    bwn_ntab_read(mac, BWN_NTAB32(33, 0)),
+		    bwn_ntab_read(mac, BWN_NTAB32(33, 20)),
+		    bwn_ntab_read(mac, BWN_NTAB32(33, 40)));
+	if (err) {
+		/* Never transmit with a half-calibrated predistorter. */
+		BWN_PHY_MASK(mac, BWN_NPHY_PAPD_EN0, ~0x1);
+		BWN_PHY_MASK(mac, BWN_NPHY_PAPD_EN1, ~0x1);
+		return (ETIMEDOUT);
+	}
+	return (0);
+}
+
 /* http://bcm-v4.sipsolutions.net/802.11/PHY/N/GetTxGain */
 static struct bwn_nphy_txgains bwn_nphy_get_tx_gains(struct bwn_mac *mac)
 {
@@ -5739,6 +6290,16 @@ static int bwn_nphy_cal_tx_iq_lo(struct bwn_mac *mac,
 
 	bwn_ntab_write_bulk(mac, BWN_NTAB16(7, 0x110), 2, gain);
 
+	/*
+	 * hw.bwn.nphy_txcal_fixes >= 2: the cal ladder (update_tx_cal_ladder)
+	 * scales the tone with txcal_bbmult, which nothing set (always 0, so
+	 * the cal measured a silent tone).  brcmsmac takes it from the
+	 * baseband multiplier of the current TX gain (table 15, 87) in
+	 * precal_txgain / cal_txgainctrl.
+	 */
+	if (fixes >= 2)
+		nphy->txcal_bbmult = bwn_ntab_read(mac, BWN_NTAB16(15, 87));
+
 	bwn_nphy_tx_cal_radio_setup(mac);
 	bwn_nphy_tx_cal_phy_setup(mac);
 
@@ -5920,6 +6481,28 @@ static int bwn_nphy_cal_tx_iq_lo(struct bwn_mac *mac,
 			bwn_ntab_read_bulk(mac, BWN_NTAB16(15, 96), length,
 						nphy->txiqlocal_bestc);
 			nphy->txiqlocal_coeffsvalid = true;
+			{
+				int dbg = 0;
+
+				TUNABLE_INT_FETCH("hw.bwn.txcal_debug", &dbg);
+				if (dbg)
+					BWN_ERRPRINTF(mac->mac_sc,
+					    "txcal: fixes=%d bbmult=%04x gain=%04x/%04x "
+					    "best=%04x %04x %04x %04x %04x %04x %04x "
+					    "%04x %04x %04x %04x\n", fixes,
+					    nphy->txcal_bbmult, gain[0], gain[1],
+					    nphy->txiqlocal_bestc[0],
+					    nphy->txiqlocal_bestc[1],
+					    nphy->txiqlocal_bestc[2],
+					    nphy->txiqlocal_bestc[3],
+					    nphy->txiqlocal_bestc[4],
+					    nphy->txiqlocal_bestc[5],
+					    nphy->txiqlocal_bestc[6],
+					    nphy->txiqlocal_bestc[7],
+					    nphy->txiqlocal_bestc[8],
+					    nphy->txiqlocal_bestc[9],
+					    nphy->txiqlocal_bestc[10]);
+			}
 			nphy->txiqlocal_chanspec.center_freq =
 						bwn_get_centre_freq(mac);
 			nphy->txiqlocal_chanspec.channel_type = bwn_get_chan_type(mac, NULL);
@@ -7567,8 +8150,8 @@ bwn_nphy_perical(struct bwn_mac *mac, int rxtype, int *rxerr)
 	struct bwn_phy *phy = &mac->mac_phy;
 	struct bwn_phy_n *nphy = phy->phy_n;
 	struct bwn_nphy_txgains target;
-	bool tpc;
-	int error, calpi;
+	bool tpc, precal;
+	int error, calpi, user[2];
 
 	*rxerr = -1;
 	if (phy->rev < 3 || nphy == NULL || nphy->mute)
@@ -7582,11 +8165,50 @@ bwn_nphy_perical(struct bwn_mac *mac, int rxtype, int *rxerr)
 		nphy->txpi.force = calpi;
 		bwn_nphy_tx_power_fix(mac);
 	}
+	{
+		int dbg = 0;
+
+		TUNABLE_INT_FETCH("hw.bwn.txcal_debug", &dbg);
+		if (dbg)
+			BWN_ERRPRINTF(mac->mac_sc, "papd: en0=%04x 298=%04x "
+			    "en1=%04x 29c=%04x eps0[0,32,63]=%08x %08x %08x\n",
+			    BWN_PHY_READ(mac, BWN_NPHY_PAPD_EN0),
+			    BWN_PHY_READ(mac, BWN_PHY_N(0x298)),
+			    BWN_PHY_READ(mac, BWN_NPHY_PAPD_EN1),
+			    BWN_PHY_READ(mac, BWN_PHY_N(0x29c)),
+			    bwn_ntab_read(mac, BWN_NTAB32(31, 0)),
+			    bwn_ntab_read(mac, BWN_NTAB32(31, 32)),
+			    bwn_ntab_read(mac, BWN_NTAB32(31, 63)));
+	}
+	precal = bwn_nphy_txcal_fixes() >= 3 && phy->rev == 6 &&
+	    bwn_nphy_ipa(mac) && !tpc;
+	if (precal) {
+		/* brcmsmac wlc_phy_precal_txgain_nphy, PHY rev 6, iPA */
+		user[0] = nphy->txpi.user[0];
+		user[1] = nphy->txpi.user[1];
+		bwn_nphy_cal_txgainctrl(mac,
+		    bwn_current_band(mac) == BWN_BAND_2G ? 12 : 14);
+	}
 	target = bwn_nphy_get_tx_gains(mac);
 	error = bwn_nphy_cal_tx_iq_lo(mac, target, true, false);
 	if (error == 0) {
+		if (bwn_nphy_ipa(mac) && phy->rev <= 6) {
+			int papd = bwn_nphy_papd_mode();
+
+			if (papd == 1)
+				(void)bwn_nphy_papd_cal(mac);
+			else if (papd == 2) {
+				BWN_PHY_MASK(mac, BWN_NPHY_PAPD_EN0, ~0x1);
+				BWN_PHY_MASK(mac, BWN_NPHY_PAPD_EN1, ~0x1);
+			}
+		}
 		*rxerr = bwn_nphy_cal_rx_iq(mac, target, rxtype, false);
 		bwn_nphy_save_cal(mac);
+	}
+	if (precal) {
+		nphy->txpi.user[0] = user[0];
+		nphy->txpi.user[1] = user[1];
+		bwn_nphy_tx_power_fix(mac);
 	}
 	if (nphy->txpi.force >= 0) {
 		nphy->txpi.force = -1;

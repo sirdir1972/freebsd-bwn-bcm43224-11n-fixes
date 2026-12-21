@@ -1,7 +1,4 @@
-From c84a9498c9dc29754f1b4112aeab4dd1b28a8866 Mon Sep 17 00:00:00 2001
-From: Patrick Kormann <pkormann@speedmail.ch>
-Date: Mon, 21 Dec 2026 18:11:04 +0100
-Subject: [PATCH 2/2] bwn: read the N-PHY PA parameters from SPROM rev 4 to 10
+bwn: read the N-PHY PA parameters from SPROM rev 4 to 10
 
 bwn_nphy_get_core_power_info() only fetched the idle TSSI targets for
 SPROM revisions 4 to 10.  The per-core PA coefficients

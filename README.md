@@ -176,11 +176,15 @@ used as the reference.
     brcmsmac does not handle this either.
 18. **"HW reset: PHY TX errors" every few minutes under load.** The PHY TX
     error interrupt is a TX FIFO underflow: the counter matches the ucode's
-    `txfunfl` statistics 1:1 (`dev.bwn.0.macstat`). Three fixes:
-    - bwn (like b43) restarted the whole MAC after 1000 errors *in total*,
-      however slowly they came. That meant a reset with dropped frames every
-      few minutes of traffic. brcmsmac only counts them. Now a restart
-      happens only on a burst: 1000 within `hw.bwn.txerr_window` (10 s).
+    `txfunfl` statistics 1:1 (`dev.bwn.0.macstat`). bwn (like b43) restarts
+    the whole MAC after 1000 errors; the counter is reset every 15 s, so a
+    restart means more than ~67 underflows per second. That is what TX
+    aggregation caused (below). Fixes:
+    - `hw.bwn.txerr_window` (10 s) was meant to restart only on a burst.
+      *Correction (22 Dec):* this assumed the count never resets; with the
+      existing 15 s reset it changes practically nothing. It is not part of
+      the upstream submission. The two fixes below (and the FIFO preload in
+      19) are what removed the resets.
     - During downloads the TX side sends aggregates of tiny TCP ACKs. At
       high MCS each MPDU takes only a few µs on air, and its DMA transfer
       doesn't keep up: ~60–90 underflows/s. A-MPDUs of small MPDUs (average
@@ -518,7 +522,7 @@ ifconfig wlan0 media autoselect mode auto
 | `sgimax` | 13 | highest MCS sent with short GI (18) |
 | `ampdu_maxsmall` | 4 | max MPDUs per A-MPDU when they average < 400 bytes (18) |
 | `ampdu_preload` | 16000 | bytes the ucode preloads into the TX FIFO before an A-MPDU; 0 = off (19); also a sysctl |
-| `txerr_window` | 10 | restart only after 1000 PHY TX errors within this many seconds; 0 = b43 behaviour (18) |
+| `txerr_window` | 10 | restart only after 1000 PHY TX errors within this many seconds; 0 = b43 behaviour; practically no effect next to the 15 s reset (18) |
 | `btshare_gpio` | 1 | drive GPIO 7 (antenna 0 BT/WLAN switch) on `BT_SHARE_ANT0` boards (17) |
 | `pwc1start` | 3 | 5 GHz start level of the extra core-1 offset (× `pwstep`) |
 | `rc_fix` | −1 | fixed MCS for tests (−1 = rate control) |

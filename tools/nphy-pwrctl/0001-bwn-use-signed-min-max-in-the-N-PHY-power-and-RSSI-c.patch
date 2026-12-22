@@ -8,9 +8,13 @@ every entry of the TSSI to power table (N-PHY tables 26/27, 0..63) ends
 up as -8 (or -1).
 
 Hardware TX power control reads that table, sees a far too low output
-power and keeps raising the gain.  On a BCM43224 (PHY rev 6) with
-hardware TX power control enabled, throughput collapsed after about
-100 s; with this change it stays stable.
+power and keeps raising the gain.
+
+On its own this does not yet give a usable table on boards with SPROM
+rev 4 to 10: their PA coefficients are not read (all zero), so the
+table comes out as zeros; the next change reads them.  With both
+changes, on a BCM43224 (PHY rev 6, SPROM rev 8) with hardware TX power
+control enabled, the throughput collapse after about 100 s is gone.
 
 bwn_nphy_rev2_rssi_cal() has the same problem with min() of signed RSSI
 samples.

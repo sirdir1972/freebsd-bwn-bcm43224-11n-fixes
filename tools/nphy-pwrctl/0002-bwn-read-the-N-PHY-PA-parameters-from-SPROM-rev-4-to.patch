@@ -7,10 +7,13 @@ SPROM revisions 4 to 10.  The per-core PA coefficients
 for these revisions.
 
 With zero PA coefficients the TSSI to power table built in
-bwn_nphy_tx_power_ctl_setup() is meaningless, and with zero 5 GHz
-maximum power the per-rate power limits for 5 GHz are zero.
+bwn_nphy_tx_power_ctl_setup() is meaningless.
 
 Read the variables; any a board does not define stay zero as before.
+The 5 GHz maximum power is read for completeness; note that
+bwn_nphy_op_recalc_txpower() still loads the per-rate limits with
+BWN_PHY_BAND_2G on both bands, so it does not affect 5 GHz limits yet
+(existing limitation, not changed here).
 
 Tested on a BCM43224 (SPROM rev 8): the table now goes from about
 19.5 dBm down to 0 dBm instead of a constant value.
